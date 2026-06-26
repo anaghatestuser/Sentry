@@ -429,6 +429,7 @@ describe('useCopyIssueDetails', () => {
       // 2001 is the occurrence type for File I/O on Main Thread
       const profileEvent = EventFixture({
         ...event,
+        title: 'TypeError: Cannot read properties of undefined',
         occurrence: {
           type: 2001,
           evidenceData: {},
@@ -449,17 +450,23 @@ describe('useCopyIssueDetails', () => {
       );
 
       expect(result).toContain('## Span Evidence');
-      expect(result).not.toContain('**Transaction:** ApiException');
+      expect(result).not.toContain(
+        '**Transaction:** TypeError: Cannot read properties of undefined'
+      );
       expect(result).toContain('**Transaction Name:** app.start');
       expect(result).toContain('**File Path:** /data/cache.db');
     });
 
     it('uses evidenceData.transactionName for profiling issues', () => {
+      // 2001 is the occurrence type for File I/O on Main Thread
       const profileEvent = EventFixture({
         ...event,
+        title: 'TypeError: Cannot read properties of undefined',
         occurrence: {
           type: 2001,
-          evidenceData: {transactionName: 'app.start'},
+          evidenceData: {
+            transactionName: 'app.start',
+          },
           evidenceDisplay: [
             {name: 'File Path', value: '/data/cache.db', important: false},
           ],
@@ -475,8 +482,12 @@ describe('useCopyIssueDetails', () => {
         organization
       );
 
-      expect(result).toContain('**Transaction:** app.start');
-      expect(result).not.toContain('**Transaction:** ApiException');
+      expect(result).toContain('## Span Evidence');
+      expect(result).toContain('**Transaction Name:** app.start');
+      expect(result).not.toContain(
+        '**Transaction:** TypeError: Cannot read properties of undefined'
+      );
+      expect(result).toContain('**File Path:** /data/cache.db');
     });
 
     it('includes regression metrics for endpoint regression issues', () => {

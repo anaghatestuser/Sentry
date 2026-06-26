@@ -171,9 +171,10 @@ function getSpanMarkdownValue(
  */
 function formatSpanEvidenceToMarkdown(event: Event, organization: Organization): string {
   const eventTransaction = event as EventTransaction;
+  const occurrenceType = event.occurrence?.type;
   const issueType =
     eventTransaction.perfProblem?.issueType ??
-    getIssueTypeFromOccurrenceType(event.occurrence?.type);
+    getIssueTypeFromOccurrenceType(occurrenceType);
 
   if (!issueType) {
     return '';
@@ -209,14 +210,21 @@ function formatSpanEvidenceToMarkdown(event: Event, organization: Organization):
 
   type EvidenceSpan = {description?: string; op?: string} | null | undefined;
   const lines: string[] = [];
-  const typeId = event.occurrence?.type;
 
-  // Match spanEvidenceKeyValueList: transaction events use event.title; profiling
-  // and other non-transaction issues use evidenceData or evidenceDisplay instead.
-  if (isTransactionBased(typeId) && event.title) {
+  const hasTransactionNameEvidenceDisplay = evidenceDisplay.some(
+    item => item?.name === 'Transaction Name'
+  );
+
+  if (
+    (eventTransaction.perfProblem || isTransactionBased(occurrenceType)) &&
+    event.title
+  ) {
     lines.push(`**Transaction:** ${event.title}`);
-  } else if (evidenceData.transactionName) {
-    lines.push(`**Transaction:** ${evidenceData.transactionName}`);
+  } else if (
+    typeof evidenceData.transactionName === 'string' &&
+    !hasTransactionNameEvidenceDisplay
+  ) {
+    lines.push(`**Transaction Name:** ${evidenceData.transactionName}`);
   } else if (evidenceData.transaction) {
     lines.push(`**Transaction:** ${evidenceData.transaction}`);
   } else if (issueType && AI_DETECTED_ISSUE_TYPES.has(issueType) && event.title) {
