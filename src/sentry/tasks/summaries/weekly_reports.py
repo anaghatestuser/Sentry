@@ -21,10 +21,14 @@ from taskbroker_client.worker.workerchild import ProcessingDeadlineExceeded
 
 from sentry import analytics, features
 from sentry.analytics.events.weekly_report import WeeklyReportSent
+from sentry.models.commit import Commit
 from sentry.models.group import Group, GroupStatus
-from sentry.models.grouphistory import GroupHistoryStatus
+from sentry.models.grouphistory import GroupHistory, GroupHistoryStatus
+from sentry.models.grouplink import GroupLink
 from sentry.models.organization import Organization, OrganizationStatus
 from sentry.models.organizationmember import OrganizationMember
+from sentry.models.pullrequest import PullRequest
+from sentry.models.repository import Repository
 from sentry.notifications.services import notifications_service
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
@@ -36,7 +40,13 @@ from sentry.tasks.summaries.metrics import (
 from sentry.tasks.summaries.organization_report_context_factory import (
     OrganizationReportContextFactory,
 )
-from sentry.tasks.summaries.utils import ONE_DAY, PAST_ISSUES_LINK_BOOST, OrganizationReportContext
+from sentry.tasks.summaries.utils import (
+    ONE_DAY,
+    PAST_ISSUES_LINK_BOOST,
+    RESOLVED_STATUSES,
+    OrganizationReportContext,
+    batch_resolve_group_urls,
+)
 from sentry.tasks.summaries.weekly_report_cache import cache_project_metrics
 from sentry.taskworker.namespaces import reports_tasks
 from sentry.types.group import GroupSubStatus
@@ -46,6 +56,7 @@ from sentry.utils import json, metrics, redis
 from sentry.utils.dates import floor_to_utc_day, to_datetime
 from sentry.utils.email import MessageBuilder
 from sentry.utils.email.sanitize import sanitize_outbound_name
+from sentry.utils.http import absolute_uri
 from sentry.utils.query import RangeQuerySetWrapper
 from sentry.utils.tracing import start_span
 
@@ -537,6 +548,90 @@ def get_group_status_badge(group: Group) -> tuple[str, str, str]:
     return ("Ongoing", "#F0F0F2", "#6A6772")
 
 
+def get_group_pull_request_url(group: Group) -> str | None:
+    group_link = (
+        GroupLink.objects.filter(
+            group_id=group.id,
+            project_id=group.project_id,
+            linked_type=GroupLink.LinkedType.pull_request,
+        )
+        .order_by("-datetime")
+        .first()
+    )
+    if group_link is None:
+        return None
+
+    pull_request = PullRequest.objects.filter(id=group_link.linked_id).first()
+    if pull_request is None:
+        return None
+
+    try:
+        return pull_request.get_external_url()
+    except Exception:
+        return None
+
+
+def get_group_commit_url(group: Group) -> str | None:
+    group_link = (
+        GroupLink.objects.filter(
+            group_id=group.id,
+            project_id=group.project_id,
+            linked_type=GroupLink.LinkedType.commit,
+        )
+        .order_by("-datetime")
+        .first()
+    )
+    if group_link is None:
+        return None
+
+    commit = Commit.objects.filter(id=group_link.linked_id).first()
+    if commit is None:
+        return None
+
+    repo = Repository.objects.filter(id=commit.repository_id).first()
+    if repo is None or not repo.url:
+        return None
+
+    return f"{repo.url}/commit/{commit.key}"
+
+
+def get_group_release_url(group: Group, group_history: GroupHistory) -> str | None:
+    release = group_history.release
+    if release is None:
+        return None
+    return absolute_uri(
+        f"/organizations/{group.project.organization.slug}/releases/{release.version}/?project={group.project_id}"
+    )
+
+
+def get_group_history_status_label(group_history: GroupHistory) -> str:
+    status = group_history.status
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST:
+        return "Resolved in PR"
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_COMMIT:
+        return "Resolved in Commit"
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_RELEASE:
+        return "Resolved in Release"
+
+    choices = GroupHistory._meta.get_field("status").choices
+    label = dict(choices).get(status, status) if choices else status
+    return str(label)
+
+
+def get_group_history_status(group: Group, group_history: GroupHistory) -> tuple[str, str | None]:
+    status = group_history.status
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST:
+        return "Resolved in PR", get_group_pull_request_url(group)
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_COMMIT:
+        return "Resolved in Commit", get_group_commit_url(group)
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_RELEASE:
+        return "Resolved in Release", get_group_release_url(group, group_history)
+
+    choices = GroupHistory._meta.get_field("status").choices
+    label = dict(choices).get(status, status) if choices else status
+    return str(label), None
+
+
 def get_group_display(group: Group) -> dict[str, str]:
     metadata = group.get_event_metadata()
     event_type = group.get_event_type()
@@ -592,6 +687,19 @@ def render_template_context(ctx, user_id: int | None) -> dict[str, Any] | None:
             return None
     else:
         return None
+
+    group_id_to_group_history: dict[int, GroupHistory] = {}
+    group_id_to_group: dict[int, Group] = {}
+    for project_ctx in user_projects:
+        for group, group_history, _count in project_ctx.key_performance_issues:
+            if group_history and group.id not in ctx.resolved_issue_urls:
+                group_id_to_group_history[group.id] = group_history
+                group_id_to_group[group.id] = group
+        for group, group_history, _count, _has_link in project_ctx.past_resolved_issues:
+            if group_history and group.id not in ctx.resolved_issue_urls:
+                group_id_to_group_history[group.id] = group_history
+                group_id_to_group[group.id] = group
+    batch_resolve_group_urls(ctx, group_id_to_group_history, group_id_to_group)
 
     notification_uuid = str(uuid.uuid4())
     local_start, local_end = get_local_dates(ctx, user_id)
@@ -731,6 +839,7 @@ def render_template_context(ctx, user_id: int | None) -> dict[str, Any] | None:
                         "title": display["title"],
                         "message": display["message"],
                         "status": "Unresolved",
+                        "status_url": None,
                         "status_color": (group_status_to_color[GroupHistoryStatus.NEW]),
                         "group_substatus": substatus,
                         "group_substatus_color": substatus_color,
@@ -749,36 +858,65 @@ def render_template_context(ctx, user_id: int | None) -> dict[str, Any] | None:
                         substatus_color,
                         substatus_text_color,
                     ) = get_group_status_badge(group)
-                    yield {
-                        "count": count,
-                        "group": group,
-                        "title": display["title"],
-                        "message": display["message"],
-                        "status": (
-                            group_history.get_status_display() if group_history else "Unresolved"
-                        ),
-                        "status_color": (
-                            group_status_to_color[group_history.status]
-                            if group_history
-                            else group_status_to_color[GroupHistoryStatus.NEW]
-                        ),
-                        "group_substatus": substatus,
-                        "group_substatus_color": substatus_color,
-                        "group_substatus_text_color": substatus_text_color,
-                    }
+                    if group_history and group_history.status in RESOLVED_STATUSES:
+                        status_label = get_group_history_status_label(group_history)
+                        status_url = ctx.resolved_issue_urls.get(group.id)
+                        resolved_badge = get_group_status_badge(Group(status=GroupStatus.RESOLVED))
+                        yield {
+                            "count": count,
+                            "group": group,
+                            "title": display["title"],
+                            "message": display["message"],
+                            "status": status_label,
+                            "status_url": status_url,
+                            "status_color": resolved_badge[1],
+                            "status_text_color": resolved_badge[2],
+                            "group_substatus": None,
+                            "group_substatus_color": None,
+                            "group_substatus_text_color": None,
+                        }
+                    else:
+                        yield {
+                            "count": count,
+                            "group": group,
+                            "title": display["title"],
+                            "message": display["message"],
+                            "status": "Unresolved",
+                            "status_url": None,
+                            "status_color": group_status_to_color[GroupHistoryStatus.NEW],
+                            "group_substatus": substatus,
+                            "group_substatus_color": substatus_color,
+                            "group_substatus_text_color": substatus_text_color,
+                        }
 
         return heapq.nlargest(3, all_key_performance_issues(), lambda d: d["count"])
 
     def past_issues():
         def all_past_issues():
             for project_ctx in user_projects:
-                for group, count, has_linked_pr_or_commit in project_ctx.past_resolved_issues:
+                for (
+                    group,
+                    group_history,
+                    count,
+                    has_linked_pr_or_commit,
+                ) in project_ctx.past_resolved_issues:
                     display = get_group_display(group)
+                    resolved_badge = get_group_status_badge(Group(status=GroupStatus.RESOLVED))
+                    status_label = (
+                        get_group_history_status_label(group_history)
+                        if group_history
+                        else "Resolved"
+                    )
+                    status_url = ctx.resolved_issue_urls.get(group.id)
                     yield {
                         "count": count,
                         "group": group,
                         "title": display["title"],
                         "message": display["message"],
+                        "status": status_label,
+                        "status_url": status_url,
+                        "status_color": resolved_badge[1],
+                        "status_text_color": resolved_badge[2],
                         "has_linked_pr_or_commit": has_linked_pr_or_commit,
                         "_relevance": count
                         * (PAST_ISSUES_LINK_BOOST if has_linked_pr_or_commit else 1),

@@ -36,7 +36,7 @@ from sentry.tasks.summaries.utils import (
     _project_key_errors_snuba,
     _project_key_performance_issues_eap,
     _project_key_performance_issues_snuba,
-    fetch_past_resolved_issue_links,
+    enrich_past_resolved_issues,
     org_key_errors,
     organization_project_issue_substatus_summaries,
     project_key_errors,
@@ -1176,6 +1176,141 @@ class WeeklyReportsTest(
             field: performance_issue[field] for field in substatus_fields
         }
 
+    @mock.patch("sentry.models.pullrequest.PullRequest.get_external_url")
+    def test_key_performance_issue_resolved_in_pr_status_links_pull_request(
+        self, get_external_url: mock.MagicMock
+    ) -> None:
+        get_external_url.return_value = "https://github.com/example/example/pull/1"
+        user = self.create_user()
+        self.create_member(teams=[self.team], user=user, organization=self.organization)
+        group = self.create_group(
+            project=self.project,
+            message="performance message",
+            status=GroupStatus.UNRESOLVED,
+            substatus=GroupSubStatus.ONGOING,
+            type=PerformanceNPlusOneGroupType.type_id,
+            data={
+                "type": "transaction",
+                "metadata": {"title": "N+1 Query", "value": "performance message"},
+            },
+        )
+        repo = self.create_repo(project=self.project)
+        pull_request = self.create_pull_request(
+            repository_id=repo.id,
+            organization_id=self.organization.id,
+            key="1",
+            title="Fix N+1 query",
+        )
+        GroupLink.objects.create(
+            group_id=group.id,
+            project_id=group.project_id,
+            linked_type=GroupLink.LinkedType.pull_request,
+            linked_id=pull_request.id,
+            relationship=GroupLink.Relationship.resolves,
+        )
+        group_history = self.create_group_history(
+            group=group,
+            status=GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST,
+        )
+        ctx = OrganizationReportContext(self.now.timestamp(), ONE_DAY * 7, self.organization)
+        project_context = ProjectContext(self.project)
+        project_context.key_performance_issues = [(group, group_history, 10)]
+        ctx.projects_context_map = {self.project.id: project_context}
+        ctx.project_ownership[user.id] = {self.project.id}
+
+        rendered_context = render_template_context(ctx, user.id)
+
+        assert rendered_context is not None
+        performance_issue = rendered_context["key_performance_issues"][0]
+        assert performance_issue["status"] == "Resolved in PR"
+        assert performance_issue["status_url"] == "https://github.com/example/example/pull/1"
+        assert performance_issue["group_substatus"] is None
+
+    def test_key_performance_issue_resolved_in_commit_status_links_commit(self) -> None:
+        user = self.create_user()
+        self.create_member(teams=[self.team], user=user, organization=self.organization)
+        group = self.create_group(
+            project=self.project,
+            message="performance message",
+            status=GroupStatus.UNRESOLVED,
+            substatus=GroupSubStatus.ONGOING,
+            type=PerformanceNPlusOneGroupType.type_id,
+            data={
+                "type": "transaction",
+                "metadata": {"title": "N+1 Query", "value": "performance message"},
+            },
+        )
+        repo = self.create_repo(project=self.project, url="https://github.com/example/example")
+        commit = self.create_commit(repo=repo, key="abc123def456")
+        GroupLink.objects.create(
+            group_id=group.id,
+            project_id=group.project_id,
+            linked_type=GroupLink.LinkedType.commit,
+            linked_id=commit.id,
+            relationship=GroupLink.Relationship.resolves,
+        )
+        group_history = self.create_group_history(
+            group=group,
+            status=GroupHistoryStatus.SET_RESOLVED_IN_COMMIT,
+        )
+        ctx = OrganizationReportContext(self.now.timestamp(), ONE_DAY * 7, self.organization)
+        project_context = ProjectContext(self.project)
+        project_context.key_performance_issues = [(group, group_history, 10)]
+        ctx.projects_context_map = {self.project.id: project_context}
+        ctx.project_ownership[user.id] = {self.project.id}
+
+        rendered_context = render_template_context(ctx, user.id)
+
+        assert rendered_context is not None
+        performance_issue = rendered_context["key_performance_issues"][0]
+        assert performance_issue["status"] == "Resolved in Commit"
+        assert (
+            performance_issue["status_url"]
+            == "https://github.com/example/example/commit/abc123def456"
+        )
+        assert performance_issue["group_substatus"] is None
+
+    def test_key_performance_issue_resolved_in_release_status_links_release(self) -> None:
+        user = self.create_user()
+        self.create_member(teams=[self.team], user=user, organization=self.organization)
+        group = self.create_group(
+            project=self.project,
+            message="performance message",
+            status=GroupStatus.UNRESOLVED,
+            substatus=GroupSubStatus.ONGOING,
+            type=PerformanceNPlusOneGroupType.type_id,
+            data={
+                "type": "transaction",
+                "metadata": {"title": "N+1 Query", "value": "performance message"},
+            },
+        )
+        release = self.create_release(
+            project=self.project,
+            version="1.0.0",
+        )
+        group_history = self.create_group_history(
+            group=group,
+            status=GroupHistoryStatus.SET_RESOLVED_IN_RELEASE,
+            release=release,
+        )
+        ctx = OrganizationReportContext(self.now.timestamp(), ONE_DAY * 7, self.organization)
+        project_context = ProjectContext(self.project)
+        project_context.key_performance_issues = [(group, group_history, 10)]
+        ctx.projects_context_map = {self.project.id: project_context}
+        ctx.project_ownership[user.id] = {self.project.id}
+
+        rendered_context = render_template_context(ctx, user.id)
+
+        assert rendered_context is not None
+        performance_issue = rendered_context["key_performance_issues"][0]
+        assert performance_issue["status"] == "Resolved in Release"
+        assert performance_issue["status_url"] is not None
+        assert (
+            f"/organizations/{self.organization.slug}/releases/1.0.0/"
+            in performance_issue["status_url"]
+        )
+        assert performance_issue["group_substatus"] is None
+
     @mock.patch("sentry.analytics.record")
     @mock.patch("sentry.tasks.summaries.weekly_reports.MessageBuilder")
     def test_email_override_simple(
@@ -1817,8 +1952,9 @@ class WeeklyReportsTest(
         )
         assert len(results) == 1
         assert results[0][0].id == group1.id
-        assert results[0][1] >= 1
-        assert results[0][2] is False
+        assert results[0][1] is None
+        assert results[0][2] >= 1
+        assert results[0][3] is False
 
     @mock.patch("sentry.tasks.summaries.utils._past_resolved_perf_counts")
     @freeze_time(before_now(days=2).replace(hour=0, minute=0, second=0, microsecond=0))
@@ -1845,7 +1981,7 @@ class WeeklyReportsTest(
             ctx, self.project, Referrer.REPORTS_PAST_RESOLVED_ISSUES.value
         )
 
-        assert results == [(group, 1, False)]
+        assert results == [(group, None, 1, False)]
         mock_perf_counts.assert_called_once()
         assert mock_perf_counts.call_args.args[2] == [group.id]
 
@@ -1968,10 +2104,10 @@ class WeeklyReportsTest(
         )
         ctx.projects_context_map[self.project.id].past_resolved_issues = results
 
-        fetch_past_resolved_issue_links(ctx)
+        enrich_past_resolved_issues(ctx)
 
         updated = ctx.projects_context_map[self.project.id].past_resolved_issues
-        has_link_by_group = {group.id: has_link for group, _count, has_link in updated}
+        has_link_by_group = {group.id: has_link for group, _history, _count, has_link in updated}
         assert has_link_by_group[group1.id] is True
         assert has_link_by_group[group2.id] is False
 

@@ -20,12 +20,15 @@ from sentry.issues.grouptype import (
     GroupCategory,
     InvalidGroupTypeError,
 )
+from sentry.models.commit import Commit
 from sentry.models.group import Group, GroupStatus
-from sentry.models.grouphistory import GroupHistory
+from sentry.models.grouphistory import GroupHistory, GroupHistoryStatus
 from sentry.models.grouplink import GroupLink
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.project import Project
+from sentry.models.pullrequest import PullRequest
+from sentry.models.repository import Repository
 from sentry.models.team import TeamStatus
 from sentry.search.eap.occurrences.query_utils import keyed_counts_subset_match
 from sentry.search.eap.occurrences.rollout_utils import EAPOccurrencesComparator
@@ -35,12 +38,23 @@ from sentry.snuba.dataset import Dataset
 from sentry.snuba.occurrences_rpc import OccurrenceCategory, Occurrences
 from sentry.types.group import GroupSubStatus
 from sentry.utils.dates import to_datetime
+from sentry.utils.http import absolute_uri
 from sentry.utils.outcomes import Outcome
 from sentry.utils.snuba import raw_snql_query
 from sentry.utils.tracing import start_span
 
 ONE_DAY = int(timedelta(days=1).total_seconds())
 logger = logging.getLogger(__name__)
+
+RESOLVED_STATUSES = frozenset(
+    {
+        GroupHistoryStatus.RESOLVED,
+        GroupHistoryStatus.SET_RESOLVED_IN_RELEASE,
+        GroupHistoryStatus.SET_RESOLVED_IN_COMMIT,
+        GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST,
+        GroupHistoryStatus.AUTO_RESOLVED,
+    }
+)
 
 
 class OrganizationReportContext:
@@ -55,6 +69,7 @@ class OrganizationReportContext:
         self.projects_context_map: dict[int, ProjectContext] = {}  # { project_id: ProjectContext }
 
         self.project_ownership: dict[int, set[int]] = {}  # { user_id: set<project_id> }
+        self.resolved_issue_urls: dict[int, str | None] = {}  # { group_id: external_url }
         for project in organization.project_set.all():
             self.projects_context_map[project.id] = ProjectContext(project)
 
@@ -90,8 +105,8 @@ class ProjectContext:
         self.key_errors_by_group: list[tuple[Group, int]] = []
         # Array of (Group, count)
         self.key_performance_issues = []
-        # Array of (Group, event_count, has_linked_pr_or_commit)
-        self.past_resolved_issues: list[tuple[Group, int, bool]] = []
+        # Array of (Group, GroupHistory | None, event_count, has_linked_pr_or_commit)
+        self.past_resolved_issues: list[tuple[Group, GroupHistory | None, int, bool]] = []
 
         self.key_replay_events = []
 
@@ -601,6 +616,7 @@ def fetch_key_performance_issue_groups(ctx: OrganizationReportContext):
         GroupHistory.objects.filter(
             group_id__in=group_id_to_group.keys(), organization_id=ctx.organization.id
         )
+        .select_related("release")
         .order_by("group_id", "-date_added")
         .distinct("group_id")
         .all()
@@ -683,7 +699,7 @@ PAST_ISSUES_LINK_BOOST = 2
 
 def project_past_resolved_issues(
     ctx: OrganizationReportContext, project: Project, referrer: str
-) -> list[tuple[Group, int, bool]]:
+) -> list[tuple[Group, GroupHistory | None, int, bool]]:
     if not project.first_event:
         return []
 
@@ -743,15 +759,16 @@ def project_past_resolved_issues(
             perf_counts = _past_resolved_perf_counts(ctx, project, perf_group_ids, referrer)
             event_counts.update(perf_counts)
 
-        # has_link is initially False; updated by fetch_past_resolved_issue_links at org level
-        scored = []
+        # has_link and group_history are initially None/False;
+        # updated by enrich_past_resolved_issues at the org level
+        scored: list[tuple[Group, GroupHistory | None, int, bool]] = []
         for group_id, count in event_counts.items():
             group = group_id_to_group.get(group_id)
             if group is None:
                 continue
-            scored.append((group, count, False))
+            scored.append((group, None, count, False))
 
-        scored.sort(key=lambda x: x[1], reverse=True)
+        scored.sort(key=lambda x: x[2], reverse=True)
         return scored
 
 
@@ -830,11 +847,127 @@ def _past_resolved_perf_counts(
     return {row["group_id"]: row["count()"] for row in rows}
 
 
-def fetch_past_resolved_issue_links(ctx: OrganizationReportContext) -> None:
+def _construct_group_url(
+    group_history: GroupHistory,
+    group: Group,
+    org_slug: str,
+    group_id_to_pr_link: dict[int, GroupLink],
+    group_id_to_commit_link: dict[int, GroupLink],
+    prs_by_id: dict[int, PullRequest],
+    commits_by_id: dict[int, Commit],
+    repos_by_id: dict[int, Repository],
+) -> str | None:
+    gid = group.id
+    status = group_history.status
+
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST:
+        gl = group_id_to_pr_link.get(gid)
+        if gl is None:
+            return None
+        pr = prs_by_id.get(gl.linked_id)
+        if pr is None:
+            return None
+        try:
+            return pr.get_external_url()
+        except Exception:
+            return None
+
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_COMMIT:
+        gl = group_id_to_commit_link.get(gid)
+        if gl is None:
+            return None
+        commit = commits_by_id.get(gl.linked_id)
+        if commit is None:
+            return None
+        repo = repos_by_id.get(commit.repository_id)
+        if repo is None or not repo.url:
+            return None
+        return f"{repo.url}/commit/{commit.key}"
+
+    if status == GroupHistoryStatus.SET_RESOLVED_IN_RELEASE:
+        if group_history.release is None:
+            return None
+        return absolute_uri(
+            f"/organizations/{org_slug}/releases/{group_history.release.version}/"
+            f"?project={group.project_id}"
+        )
+
+    return None
+
+
+def batch_resolve_group_urls(
+    ctx: OrganizationReportContext,
+    group_id_to_group_history: dict[int, GroupHistory],
+    group_id_to_group: dict[int, Group],
+) -> None:
+    """Batch-resolve external URLs for resolved groups and store in ctx.resolved_issue_urls."""
+    if not group_id_to_group_history:
+        return
+
+    link_group_ids = [
+        gid
+        for gid, gh in group_id_to_group_history.items()
+        if gh.status
+        in (
+            GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST,
+            GroupHistoryStatus.SET_RESOLVED_IN_COMMIT,
+        )
+    ]
+
+    group_id_to_pr_link: dict[int, GroupLink] = {}
+    group_id_to_commit_link: dict[int, GroupLink] = {}
+    prs_by_id: dict[int, PullRequest] = {}
+    commits_by_id: dict[int, Commit] = {}
+    repos_by_id: dict[int, Repository] = {}
+
+    if link_group_ids:
+        group_links = list(
+            GroupLink.objects.filter(
+                group_id__in=link_group_ids,
+                linked_type__in=[GroupLink.LinkedType.pull_request, GroupLink.LinkedType.commit],
+                relationship=GroupLink.Relationship.resolves,
+            )
+            .order_by("group_id", "linked_type", "-datetime")
+            .distinct("group_id", "linked_type")
+        )
+        for gl in group_links:
+            if gl.linked_type == GroupLink.LinkedType.pull_request:
+                group_id_to_pr_link[gl.group_id] = gl
+            else:
+                group_id_to_commit_link[gl.group_id] = gl
+
+        pr_linked_ids = [gl.linked_id for gl in group_id_to_pr_link.values()]
+        commit_linked_ids = [gl.linked_id for gl in group_id_to_commit_link.values()]
+
+        if pr_linked_ids:
+            prs_by_id = {pr.id: pr for pr in PullRequest.objects.filter(id__in=pr_linked_ids)}
+        if commit_linked_ids:
+            commits_by_id = {c.id: c for c in Commit.objects.filter(id__in=commit_linked_ids)}
+            commit_repo_ids = {c.repository_id for c in commits_by_id.values()}
+            if commit_repo_ids:
+                repos_by_id = {r.id: r for r in Repository.objects.filter(id__in=commit_repo_ids)}
+
+    for gid, gh in group_id_to_group_history.items():
+        group = group_id_to_group.get(gid)
+        if group is None:
+            continue
+        ctx.resolved_issue_urls[gid] = _construct_group_url(
+            gh,
+            group,
+            ctx.organization.slug,
+            group_id_to_pr_link,
+            group_id_to_commit_link,
+            prs_by_id,
+            commits_by_id,
+            repos_by_id,
+        )
+
+
+def enrich_past_resolved_issues(ctx: OrganizationReportContext) -> None:
     all_group_ids: list[int] = []
     for project_ctx in ctx.projects_context_map.values():
         all_group_ids.extend(
-            group.id for group, _count, _has_link in project_ctx.past_resolved_issues
+            group.id for group, _history, _count, _has_link in project_ctx.past_resolved_issues
         )
 
     if not all_group_ids:
@@ -848,16 +981,29 @@ def fetch_past_resolved_issue_links(ctx: OrganizationReportContext) -> None:
         ).values_list("group_id", flat=True)
     )
 
+    group_history_qs = (
+        GroupHistory.objects.filter(
+            group_id__in=all_group_ids,
+            organization_id=ctx.organization.id,
+            status__in=RESOLVED_STATUSES,
+        )
+        .select_related("release")
+        .order_by("group_id", "-date_added")
+        .distinct("group_id")
+        .all()
+    )
+    group_id_to_group_history = {g.group_id: g for g in group_history_qs}
+
     for project_ctx in ctx.projects_context_map.values():
         project_ctx.past_resolved_issues = [
-            (group, count, group.id in groups_with_links)
-            for group, count, _has_link in project_ctx.past_resolved_issues
+            (group, group_id_to_group_history.get(group.id), count, group.id in groups_with_links)
+            for group, _history, count, _has_link in project_ctx.past_resolved_issues
         ]
 
     # Re-sort with link boost applied, then truncate to top 3
     for project_ctx in ctx.projects_context_map.values():
         project_ctx.past_resolved_issues.sort(
-            key=lambda x: x[1] * (PAST_ISSUES_LINK_BOOST if x[2] else 1),
+            key=lambda x: x[2] * (PAST_ISSUES_LINK_BOOST if x[3] else 1),
             reverse=True,
         )
         project_ctx.past_resolved_issues = project_ctx.past_resolved_issues[:3]

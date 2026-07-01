@@ -14,10 +14,17 @@ from sentry.issues.grouptype import (
     PerformanceSlowDBQueryGroupType,
 )
 from sentry.models.group import Group, GroupStatus
+from sentry.models.grouphistory import GroupHistory, GroupHistoryStatus
 from sentry.models.organization import Organization
 from sentry.models.project import Project
+from sentry.models.release import Release
 from sentry.tasks.summaries.utils import ONE_DAY, OrganizationReportContext, ProjectContext
-from sentry.tasks.summaries.weekly_reports import get_group_display, render_template_context
+from sentry.tasks.summaries.weekly_reports import (
+    get_group_display,
+    get_group_history_status,
+    get_group_status_badge,
+    render_template_context,
+)
 from sentry.types.group import GroupSubStatus
 from sentry.utils import loremipsum
 from sentry.utils.auth import AuthenticatedHttpRequest
@@ -164,45 +171,77 @@ class DebugWeeklyReportView(MailPreviewView):
                 PerformanceSlowDBQueryGroupType,
                 PerformanceNPlusOneGroupType,
                 PerformanceP95EndpointRegressionGroupType,
+                PerformanceSlowDBQueryGroupType,
             ]
-            project_context.key_performance_issues = [
-                (
-                    make_debug_group(
-                        group_id=20000 + (project.id * 100) + group_index,
-                        project=project,
-                        title=make_debug_issue_title(random, performance_issue_type.description),
-                        message=make_debug_issue_message(random),
-                        group_type=performance_issue_type,
-                        event_type="transaction",
-                        status=substatuses[group_index][0],
-                        substatus=substatuses[group_index][1],
-                    ),
-                    None,
-                    random.randint(100, 1000),
+            debug_release = Release(organization_id=organization.id, version="1.0.0")
+            performance_issue_statuses = [
+                None,
+                GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST,
+                GroupHistoryStatus.SET_RESOLVED_IN_COMMIT,
+                GroupHistoryStatus.SET_RESOLVED_IN_RELEASE,
+            ]
+            project_context.key_performance_issues = []
+            for group_index, performance_issue_type in enumerate(performance_issue_types):
+                sub_index = group_index % len(substatuses)
+                group = make_debug_group(
+                    group_id=20000 + (project.id * 100) + group_index,
+                    project=project,
+                    title=make_debug_issue_title(random, performance_issue_type.description),
+                    message=make_debug_issue_message(random),
+                    group_type=performance_issue_type,
+                    event_type="transaction",
+                    status=substatuses[sub_index][0],
+                    substatus=substatuses[sub_index][1],
                 )
-                for group_index, performance_issue_type in enumerate(performance_issue_types)
-            ]
+                status = performance_issue_statuses[group_index]
+                if status == GroupHistoryStatus.SET_RESOLVED_IN_RELEASE:
+                    group_history = GroupHistory(
+                        group=group,
+                        project=project,
+                        organization=organization,
+                        status=status,
+                        release=debug_release,
+                    )
+                elif status is not None:
+                    group_history = GroupHistory(
+                        group=group,
+                        project=project,
+                        organization=organization,
+                        status=status,
+                    )
+                else:
+                    group_history = None
+                project_context.key_performance_issues.append(
+                    (group, group_history, random.randint(100, 1000))
+                )
 
-            project_context.past_resolved_issues = [
-                (
-                    make_debug_group(
-                        group_id=30000 + (project.id * 100) + group_index,
-                        project=project,
-                        title=make_debug_issue_title(
-                            random,
-                            random.choice(["TypeError", "ValueError", "RuntimeError"]),
-                        ),
-                        message=make_debug_issue_message(random),
-                        group_type=ErrorGroupType,
-                        event_type="error",
-                        status=GroupStatus.RESOLVED,
-                        substatus=GroupSubStatus.NEW,
-                    ),
-                    random.randint(100, 5000),
-                    random.choice([True, False]),
-                )
-                for group_index in range(3)
+            resolved_history_statuses: list[int] = [
+                GroupHistoryStatus.SET_RESOLVED_IN_PULL_REQUEST,
+                GroupHistoryStatus.SET_RESOLVED_IN_COMMIT,
+                GroupHistoryStatus.SET_RESOLVED_IN_RELEASE,
             ]
+            project_context.past_resolved_issues = []
+            for group_index in range(3):
+                group = make_debug_group(
+                    group_id=30000 + (project.id * 100) + group_index,
+                    project=project,
+                    title=make_debug_issue_title(
+                        random,
+                        random.choice(["TypeError", "ValueError", "RuntimeError"]),
+                    ),
+                    message=make_debug_issue_message(random),
+                    group_type=ErrorGroupType,
+                    event_type="error",
+                    status=GroupStatus.RESOLVED,
+                    substatus=GroupSubStatus.NEW,
+                )
+                resolved_gh: GroupHistory | None = GroupHistory(
+                    status=resolved_history_statuses[group_index % len(resolved_history_statuses)],
+                    organization_id=organization.id,
+                )
+                project_context.past_resolved_issues.append(
+                    (group, resolved_gh, random.randint(100, 5000), random.choice([True, False]))
+                )
 
             ctx.projects_context_map[project.id] = project_context
 
@@ -216,14 +255,22 @@ class DebugWeeklyReportView(MailPreviewView):
             context["show_past_issues"] = True
             past_issues: list[dict[str, Any]] = []
             for project_ctx in ctx.projects_context_map.values():
-                for group, count, has_link in project_ctx.past_resolved_issues:
+                for group, gh, count, has_link in project_ctx.past_resolved_issues:
                     display = get_group_display(group)
+                    resolved_badge = get_group_status_badge(Group(status=GroupStatus.RESOLVED))
+                    resolved_label, resolved_url = (
+                        get_group_history_status(group, gh) if gh else ("Resolved", None)
+                    )
                     past_issues.append(
                         {
                             "count": count,
                             "group": group,
                             "title": display["title"],
                             "message": display["message"],
+                            "status": resolved_label,
+                            "status_url": resolved_url,
+                            "status_color": resolved_badge[1],
+                            "status_text_color": resolved_badge[2],
                             "has_linked_pr_or_commit": has_link,
                         }
                     )
