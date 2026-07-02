@@ -1,4 +1,4 @@
-import {Component, Fragment} from 'react';
+import {Fragment, useEffect, useRef} from 'react';
 import styled from '@emotion/styled';
 
 import type {Permissions, WebhookEvent} from 'sentry/types/integrations';
@@ -10,23 +10,43 @@ import {SubscriptionBox} from 'sentry/views/settings/organizationDeveloperSettin
 
 type Resource = (typeof EVENT_CHOICES)[number];
 
-type DefaultProps = {
-  webhookDisabled: boolean;
-};
-
-type Props = DefaultProps & {
+type Props = {
   events: WebhookEvent[];
   onChange: (events: WebhookEvent[]) => void;
   permissions: Permissions;
+  webhookDisabled?: boolean;
 };
 
-export class Subscriptions extends Component<Props> {
-  static defaultProps: DefaultProps = {
-    webhookDisabled: false,
-  };
+export function Subscriptions({
+  events,
+  onChange,
+  permissions,
+  webhookDisabled = false,
+}: Props) {
+  // Keep a stable ref to the latest `onChange` so the effect below can call
+  // it without listing it as a dependency (avoiding spurious re-runs when the
+  // parent re-renders and passes a new function identity).
+  const onChangeRef = useRef(onChange);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  });
 
-  componentDidUpdate(prevProps: Props) {
-    const {webhookDisabled, permissions, events} = this.props;
+  // Track the previously-seen props so we can mirror the class component's
+  // `componentDidUpdate`, which only ran on updates (never on the initial mount)
+  // and compared against the previous props. A ref keeps these out of the
+  // effect's dependency array, which a `usePrevious` value must not be.
+  const prevPropsRef = useRef<{events: WebhookEvent[]; webhookDisabled: boolean} | null>(
+    null
+  );
+
+  useEffect(() => {
+    const prevProps = prevPropsRef.current;
+    prevPropsRef.current = {events, webhookDisabled};
+
+    // Skip the initial mount, matching `componentDidUpdate`.
+    if (!prevProps) {
+      return;
+    }
 
     const permittedEvents = events.filter(
       resource => permissions[PERMISSIONS_MAP[resource]] !== 'no-access'
@@ -34,54 +54,46 @@ export class Subscriptions extends Component<Props> {
 
     // When disabling webhooks unset the events
     if (!prevProps.webhookDisabled && webhookDisabled && prevProps.events.length) {
-      this.save([]);
+      onChangeRef.current([]);
       return;
     }
 
     if (JSON.stringify(events) !== JSON.stringify(permittedEvents)) {
-      this.save(permittedEvents);
+      onChangeRef.current(permittedEvents);
     }
-  }
+  }, [webhookDisabled, permissions, events]);
 
-  onChange = (resource: Resource, checked: boolean) => {
-    const events = new Set(this.props.events);
+  const handleChange = (resource: Resource, checked: boolean) => {
+    const newEvents = new Set(events);
     if (checked) {
-      events.add(resource);
+      newEvents.add(resource);
     } else {
-      events.delete(resource);
+      newEvents.delete(resource);
     }
-    this.save(Array.from(events));
+    onChangeRef.current(Array.from(newEvents));
   };
 
-  save = (events: WebhookEvent[]) => {
-    this.props.onChange(events);
-  };
-
-  render() {
-    const {permissions, webhookDisabled, events} = this.props;
-
-    return (
-      <SubscriptionGrid>
-        {EVENT_CHOICES.map(choice => {
-          const disabledFromPermissions =
-            permissions[PERMISSIONS_MAP[choice]] === 'no-access';
-          return (
-            <Fragment key={choice}>
-              <SubscriptionBox
-                key={choice}
-                disabledFromPermissions={disabledFromPermissions}
-                webhookDisabled={webhookDisabled}
-                checked={events.includes(choice) && !disabledFromPermissions}
-                resource={choice}
-                onChange={this.onChange}
-                isNew={false}
-              />
-            </Fragment>
-          );
-        })}
-      </SubscriptionGrid>
-    );
-  }
+  return (
+    <SubscriptionGrid>
+      {EVENT_CHOICES.map(choice => {
+        const disabledFromPermissions =
+          permissions[PERMISSIONS_MAP[choice]] === 'no-access';
+        return (
+          <Fragment key={choice}>
+            <SubscriptionBox
+              key={choice}
+              disabledFromPermissions={disabledFromPermissions}
+              webhookDisabled={webhookDisabled}
+              checked={events.includes(choice) && !disabledFromPermissions}
+              resource={choice}
+              onChange={handleChange}
+              isNew={false}
+            />
+          </Fragment>
+        );
+      })}
+    </SubscriptionGrid>
+  );
 }
 
 const SubscriptionGrid = styled('div')`
