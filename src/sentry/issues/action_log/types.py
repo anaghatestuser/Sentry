@@ -86,6 +86,7 @@ class GroupActionType(IntEnum):
     AUTOFIX_CODING_COMPLETE = 27
     SET_REGRESSED = 28
     PULL_REQUEST_CLOSED = 29
+    RECONCILE_FEATURES = 30
 
 
 class GroupAction(BaseModel, abc.ABC):
@@ -326,3 +327,17 @@ class PullRequestClosedAction(GroupAction):
     @classmethod
     def get_type(cls) -> GroupActionType:
         return GroupActionType.PULL_REQUEST_CLOSED
+
+
+class _ReconcileFeatureAction(GroupAction):
+    """
+    Action to reset a single derived feature to a known-correct value
+    based on out-of-log information.
+    """
+
+    feature_name: str
+    new_value: object
+
+    @classmethod
+    def get_type(cls) -> GroupActionType:
+        return GroupActionType.RECONCILE_FEATURES

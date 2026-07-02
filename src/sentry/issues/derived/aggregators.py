@@ -13,6 +13,7 @@ from sentry.issues.derived.framework import (
     aggregator,
     emit,
 )
+from sentry.issues.derived.reconciliation import reconcile_features
 from sentry.issues.models.groupactionlogentry import GroupActionLogEntry
 from sentry.issues.progress_state import IssueProgressState
 
@@ -30,9 +31,12 @@ def track_views(state: StateView, entry: GroupActionLogEntry) -> AggregatorResul
         GroupActionType.RESOLVED_IN_PULL_REQUEST,
         GroupActionType.ARCHIVE,
         GroupActionType.SET_REGRESSED,
+        GroupActionType.RECONCILE_FEATURES,
     ),
 )
 def track_status(state: StateView, entry: GroupActionLogEntry) -> AggregatorResult:
+    if entry.type == GroupActionType.RECONCILE_FEATURES:
+        return reconcile_features(state, entry, STATUS)
     current = state[STATUS]
     resolves = (
         GroupActionType.RESOLVE.value,
@@ -104,6 +108,9 @@ _ACTION_TO_MIN_PROGRESS: dict[int, IssueProgressState] = {
     deps=(STATUS,),
 )
 def track_progress(state: StateView, entry: GroupActionLogEntry) -> AggregatorResult:
+    # RECONCILE_FEATURES entries may change STATUS, which requires progress
+    # to react (e.g. closing nulls progress). No fall-through guard needed
+    # since PROGRESS is not currently reconcilable.
     current = state[PROGRESS]
     ts = entry.date_added
 
