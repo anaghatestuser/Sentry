@@ -66,7 +66,9 @@ describe('RevealOnHover', () => {
       <RevealOnHover>
         <span>Label</span>
         <RevealOnHover.Action>
-          <Button onClick={onClick}>Copy</Button>
+          <Button aria-label="Copy" onClick={onClick}>
+            Copy
+          </Button>
         </RevealOnHover.Action>
       </RevealOnHover>
     );
@@ -83,7 +85,7 @@ describe('RevealOnHover', () => {
           <Button>Copy</Button>
         </RevealOnHover.Action>
         <RevealOnHover.Action>
-          <Button aria-label="Delete">Delete</Button>
+          <Button>Delete</Button>
         </RevealOnHover.Action>
       </RevealOnHover>
     );
@@ -137,7 +139,9 @@ describe('RevealOnHover', () => {
           <div className={className}>
             <span>Content</span>
             <RevealOnHover.Action>
-              <Button onClick={onClick}>Copy</Button>
+              <Button aria-label="Copy" onClick={onClick}>
+                Copy
+              </Button>
             </RevealOnHover.Action>
           </div>
         )}
