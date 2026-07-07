@@ -57,6 +57,8 @@ class FakeEntry:
     actor_type: int = GroupActorType.SYSTEM
     actor_id: int = 0
     data: dict[str, object] = field(default_factory=dict)
+    group_id: int = 1
+    original_group_id: int | None = None
 
 
 def _ts(year: int = 2025, month: int = 1, day: int = 1, hour: int = 0) -> datetime:
@@ -514,6 +516,117 @@ def test_last_progressed_at_set_on_reopen() -> None:
             FakeEntry(type=GroupActionType.UNRESOLVE, date_added=_ts(hour=2)),
         ],
     ) == _ts(hour=2)
+
+
+# ---------------------------------------------------------------------------
+# Merge-aware behavior
+# ---------------------------------------------------------------------------
+
+
+def _merged(type: int, **kwargs: Any) -> FakeEntry:
+    """An entry inherited from a group that was merged into the canonical one."""
+    return FakeEntry(type=type, group_id=1, original_group_id=2, **kwargs)
+
+
+########################## STATUS ##########################
+
+
+def test_merged_resolve_does_not_close() -> None:
+    """
+    Test that track_status ignores a resolution action from a merged in group
+    """
+    assert (
+        _run_for_feature(
+            STATUS,
+            [
+                _merged(GroupActionType.RESOLVE),
+            ],
+        )
+        == IssueStatus.OPEN
+    )
+
+
+def test_merged_unresolve_does_not_reopen() -> None:
+    """
+    Test that an unresolve action from a merged in group doesn't result in the destination group's
+    issue status reverting to open
+    """
+    assert (
+        _run_for_feature(
+            STATUS,
+            [
+                FakeEntry(type=GroupActionType.RESOLVE),
+                _merged(GroupActionType.UNRESOLVE),
+            ],
+        )
+        == IssueStatus.CLOSED
+    )
+
+
+########################## PROGRESS ##########################
+
+
+def test_merged_assign_advances_progress() -> None:
+    """
+    Test that an assignment advances progress regardless of which group it came from
+    """
+    assert (
+        _run_for_feature(
+            PROGRESS,
+            [
+                _merged(GroupActionType.ASSIGN),
+            ],
+        )
+        == IssueProgressState.ASSIGNED
+    )
+
+
+def test_merged_set_priority_does_not_advance_progress() -> None:
+    """
+    Test that a merged group's set priority action doesn't advance the destination group's progress
+    (assuming the destination group does NOT have a priority set)
+    """
+    assert (
+        _run_for_feature(
+            PROGRESS,
+            [
+                _merged(GroupActionType.SET_PRIORITY),
+            ],
+        )
+        == IssueProgressState.IDENTIFIED
+    )
+
+
+def test_merged_set_priority_does_not_override_native() -> None:
+    """
+    Test that the destination group's RCA action stands even if the merged in
+    group's set priority action is more recent
+    """
+    assert (
+        _run_for_feature(
+            PROGRESS,
+            [
+                FakeEntry(type=GroupActionType.ROOT_CAUSE_IDENTIFIED, date_added=_ts(hour=1)),
+                _merged(GroupActionType.SET_PRIORITY, date_added=_ts(hour=2)),
+            ],
+        )
+        == IssueProgressState.DIAGNOSED
+    )
+
+
+def test_merged_root_cause_does_not_advance_progress() -> None:
+    """
+    Test that only an assignment action from a merged in group falls through; other merged in actions stay a no-op
+    """
+    assert (
+        _run_for_feature(
+            PROGRESS,
+            [
+                _merged(GroupActionType.ROOT_CAUSE_IDENTIFIED),
+            ],
+        )
+        == IssueProgressState.IDENTIFIED
+    )
 
 
 # ---------------------------------------------------------------------------
