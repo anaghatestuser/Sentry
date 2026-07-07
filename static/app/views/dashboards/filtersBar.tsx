@@ -1,5 +1,6 @@
-import {useEffect, useMemo, useState} from 'react';
+import {Fragment, useEffect, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
+import {useTheme} from '@emotion/react';
 import type {Location} from 'history';
 import {createParser, useQueryState} from 'nuqs';
 
@@ -28,6 +29,7 @@ import type {User} from 'sentry/types/user';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {defined} from 'sentry/utils/defined';
 import {useMaxPickableDays} from 'sentry/utils/useMaxPickableDays';
+import {useMedia} from 'sentry/utils/useMedia';
 import {useOrganization} from 'sentry/utils/useOrganization';
 import {useUser} from 'sentry/utils/useUser';
 import {useUserTeams} from 'sentry/utils/useUserTeams';
@@ -136,6 +138,8 @@ export function FiltersBar({
   storageNamespace,
   widgetLimitReached = false,
 }: FiltersBarProps) {
+  const theme = useTheme();
+  const isMobile = useMedia(`(max-width: ${theme.breakpoints.sm})`);
   const organization = useOrganization();
   const currentUser = useUser();
   const {teams: userTeams} = useUserTeams();
@@ -263,41 +267,51 @@ export function FiltersBar({
     defined(dashboard?.id) &&
     defined(onAddWidget);
 
+  const pageFilterElements = (
+    <Fragment>
+      <ProjectPageFilter
+        disabled={isEditingDashboard}
+        storageNamespace={storageNamespace}
+        onChange={() => {
+          trackAnalytics('dashboards2.filter.change', {
+            organization,
+            filter_type: 'project',
+          });
+        }}
+      />
+      <EnvironmentPageFilter
+        disabled={isEditingDashboard}
+        storageNamespace={storageNamespace}
+        onChange={() => {
+          trackAnalytics('dashboards2.filter.change', {
+            organization,
+            filter_type: 'environment',
+          });
+        }}
+      />
+      <DatePageFilter
+        disabled={isEditingDashboard}
+        maxPickableDays={maxPickableDaysOptions.maxPickableDays}
+        onChange={() => {
+          trackAnalytics('dashboards2.filter.change', {
+            organization,
+            filter_type: 'date',
+          });
+        }}
+      />
+    </Fragment>
+  );
+
   return (
     <Wrapper>
       <FiltersRow>
-        <PageFilterBar condensed>
-          <ProjectPageFilter
-            disabled={isEditingDashboard}
-            storageNamespace={storageNamespace}
-            onChange={() => {
-              trackAnalytics('dashboards2.filter.change', {
-                organization,
-                filter_type: 'project',
-              });
-            }}
-          />
-          <EnvironmentPageFilter
-            disabled={isEditingDashboard}
-            storageNamespace={storageNamespace}
-            onChange={() => {
-              trackAnalytics('dashboards2.filter.change', {
-                organization,
-                filter_type: 'environment',
-              });
-            }}
-          />
-          <DatePageFilter
-            disabled={isEditingDashboard}
-            maxPickableDays={maxPickableDaysOptions.maxPickableDays}
-            onChange={() => {
-              trackAnalytics('dashboards2.filter.change', {
-                organization,
-                filter_type: 'date',
-              });
-            }}
-          />
-        </PageFilterBar>
+        {isMobile ? (
+          <MobileFiltersStack>{pageFilterElements}</MobileFiltersStack>
+        ) : (
+          <PageFilterBarWrapper>
+            <PageFilterBar>{pageFilterElements}</PageFilterBar>
+          </PageFilterBarWrapper>
+        )}
         <SortableReleasesSelect
           sortBy={releaseSort}
           selectedReleases={selectedReleases}
@@ -444,12 +458,41 @@ const parseReleaseSort = createParser({
   serialize: (value: ReleasesSortOption): string => value,
 }).withDefault(DEFAULT_RELEASES_SORT);
 
+const MobileFiltersStack = styled('div')`
+  display: flex;
+  flex-direction: column;
+  gap: ${p => p.theme.space.md};
+  width: 100%;
+
+  /* Each filter takes full width on mobile */
+  & > * {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+
+    /* Ensure buttons inside take full width */
+    & button[aria-haspopup] {
+      width: 100%;
+      max-width: 100%;
+    }
+  }
+`;
+
+const PageFilterBarWrapper = styled('div')`
+  display: contents;
+`;
+
 const Wrapper = styled('div')`
   display: flex;
   flex-direction: row;
   gap: ${p => p.theme.space.lg};
   margin-bottom: ${p => p.theme.space.xl};
   align-items: flex-start;
+
+  @media (max-width: ${p => p.theme.breakpoints.sm}) {
+    flex-direction: column;
+    gap: ${p => p.theme.space.md};
+  }
 `;
 
 const FiltersRow = styled('div')`
@@ -461,6 +504,12 @@ const FiltersRow = styled('div')`
 
   & button[aria-haspopup] {
     height: 100%;
+    width: 100%;
+  }
+
+  @media (max-width: ${p => p.theme.breakpoints.sm}) {
+    flex-direction: column;
+    gap: ${p => p.theme.space.md};
     width: 100%;
   }
 `;
