@@ -1,14 +1,15 @@
-// we need forwardRef for class components
-// eslint-disable-next-line no-restricted-syntax
-import {Component, forwardRef} from 'react';
-import debounce from 'lodash/debounce';
+import {forwardRef, useEffect, useState} from 'react';
+import {useQuery} from '@tanstack/react-query';
 
 import {addErrorMessage} from 'sentry/actionCreators/indicator';
-import {Client} from 'sentry/api';
 import type {ReactSelect} from 'sentry/components/forms/controls/reactSelectWrapper';
 import {t} from 'sentry/locale';
+import {apiFetch} from 'sentry/utils/api/apiFetch';
+import type {ApiQueryKey} from 'sentry/utils/api/apiQueryKey';
+import {normalizeQueryKey} from 'sentry/utils/api/apiQueryKey';
 import {handleXhrErrorResponse} from 'sentry/utils/handleXhrErrorResponse';
 import type {RequestError} from 'sentry/utils/requestError/requestError';
+import {useDebouncedValue} from 'sentry/utils/useDebouncedValue';
 
 import type {ControlProps, GeneralSelectValue} from './';
 import {Select} from './';
@@ -26,107 +27,76 @@ export interface SelectAsyncControlProps<TData = any> {
   value: ControlProps['value'];
   defaultOptions?: boolean | GeneralSelectValue[];
   forwardedRef?: React.Ref<typeof ReactSelect<GeneralSelectValue>>;
+  placeholder?: React.ReactNode;
 }
 
-type State = {
-  query?: string;
-};
+const DEBOUNCE_MS = 250;
 
 /**
  * Performs an API request to `url` to fetch the options
  */
-class SelectAsyncControl<TData = unknown> extends Component<
-  SelectAsyncControlProps<TData>
-> {
-  static defaultProps = {
-    placeholder: '--',
-    defaultOptions: true,
-  };
+function SelectAsyncControl<TData = unknown>({
+  url,
+  value,
+  onQuery,
+  onResults,
+  forwardedRef,
+  placeholder = '--',
+  defaultOptions = true,
+  ...props
+}: SelectAsyncControlProps<TData>) {
+  const [inputQuery, setInputQuery] = useState('');
+  const debouncedQuery = useDebouncedValue(inputQuery, DEBOUNCE_MS);
 
-  constructor(props: SelectAsyncControlProps<TData>) {
-    super(props);
-    this.api = new Client();
-    this.state = {
-      query: '',
-    };
-    this.cache = {};
-  }
+  const queryParams =
+    typeof onQuery === 'function' ? onQuery(debouncedQuery) : {query: debouncedQuery};
 
-  state: State = {};
+  const {
+    data: options = [],
+    isPending,
+    isError,
+    error,
+  } = useQuery({
+    // `url` is a dynamic prop (not a KnownSentryApiUrl), so we bypass the branded
+    // ApiQueryKey constraint with a double cast — the same pattern used in the codebase
+    // for runtime URLs (e.g. useAskSeerPolling.tsx).
+    queryKey: normalizeQueryKey([url, {query: queryParams}] as unknown as ApiQueryKey),
+    queryFn: apiFetch<TData>,
+    enabled: defaultOptions !== false || debouncedQuery.length > 0,
+    staleTime: 0,
+    select: ({json}) =>
+      typeof onResults === 'function' ? onResults(json) : (json as unknown as Result[]),
+  });
 
-  componentWillUnmount() {
-    if (!this.api) {
+  useEffect(() => {
+    if (!isError) {
       return;
     }
-    this.api.clear();
-    this.api = null;
-  }
+    addErrorMessage(t('There was a problem with the request.'));
+    handleXhrErrorResponse('SelectAsync failed', error as RequestError);
+    // eslint-disable-next-line no-console
+    console.error(error);
+  }, [isError, error]);
 
-  api: Client | null;
-  cache: Record<string, unknown>;
-
-  doQuery = debounce((cb: (...args: [Error] | [null, TData]) => void) => {
-    const {url, onQuery} = this.props;
-    const {query} = this.state;
-
-    if (!this.api) {
-      return null;
-    }
-
-    return this.api
-      .requestPromise(url, {
-        query: typeof onQuery === 'function' ? onQuery(query) : {query},
-      })
-      .then(
-        (data: TData) => cb(null, data),
-        (err: Error) => cb(err)
-      );
-  }, 250);
-
-  handleLoadOptions = (): Promise<any> =>
-    new Promise<TData>((resolve, reject) => {
-      this.doQuery((...errorOrData) => {
-        if (errorOrData[0]) {
-          reject(errorOrData[0]);
-        } else {
-          resolve(errorOrData[1]);
+  return (
+    <Select
+      key={String(value)}
+      ref={forwardedRef}
+      value={value}
+      placeholder={placeholder}
+      options={options}
+      // Disable client-side filtering: the server already filters by the query,
+      // and local re-filtering would discard valid results during debounce transitions.
+      filterOption={() => true}
+      isLoading={isPending || inputQuery !== debouncedQuery}
+      onInputChange={(newQuery, actionMeta) => {
+        if (actionMeta.action === 'input-change') {
+          setInputQuery(newQuery);
         }
-      });
-    }).then(
-      resp => {
-        const {onResults} = this.props;
-        return typeof onResults === 'function' ? onResults(resp) : resp;
-      },
-      (err: RequestError) => {
-        addErrorMessage(t('There was a problem with the request.'));
-        handleXhrErrorResponse('SelectAsync failed', err);
-        // eslint-disable-next-line no-console
-        console.error(err);
-      }
-    );
-
-  handleInputChange = (query: any) => {
-    this.setState({query});
-  };
-
-  render() {
-    const {value, forwardedRef, defaultOptions, ...props} = this.props;
-    return (
-      <Select
-        // The key is used as a way to force a reload of the options:
-        // https://github.com/JedWatson/react-select/issues/1879#issuecomment-316871520
-        key={String(value)}
-        ref={forwardedRef}
-        value={value}
-        defaultOptions={defaultOptions}
-        loadOptions={this.handleLoadOptions}
-        onInputChange={this.handleInputChange}
-        async
-        cache={this.cache}
-        {...props}
-      />
-    );
-  }
+      }}
+      {...props}
+    />
+  );
 }
 
 export const SelectAsync = forwardRef((p: any, ref: any) => {
