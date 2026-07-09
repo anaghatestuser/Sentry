@@ -99,6 +99,7 @@ def run_detector(
 
 
 def compare_span_first_problems_to_control_data(
+    project: Project,
     span_first_problems_by_grouptype: dict[str, list[PerformanceProblem]],
     all_control_problems: Sequence[PerformanceProblem],
     get_source_of_truth: Callable[[str], SourceOfTruth],
@@ -126,24 +127,13 @@ def compare_span_first_problems_to_control_data(
     for grouptype, span_first_problems in span_first_problems_by_grouptype.items():
         control_problems = control_problems_by_grouptype.get(grouptype) or []
 
-        # TODO: Fingerprint parity proves the detectors agree on which problems exist and how
-        # they're grouped, but doesn't validate the rest of the `PerformanceProblem` payload
-        # (`evidence_data`, `desc`, `offender_span_ids`, `parent_span_ids`, `cause_span_ids`,
-        # `evidence_display`). For most detectors these are derived from the same source data as the
-        # fingerprint, so divergence is unlikely -- but unlikely isn't impossible, and a mismatch
-        # there would mean end users see different issue details despite identical fingerprints.
-        # Once the fingerprint metric shows that the fingerprints are reliably matching, extend the
-        # comparison to cover these fields before cutover.
-        control_fingerprints = {problem.fingerprint for problem in control_problems}
-        span_first_fingerprints = {problem.fingerprint for problem in span_first_problems}
-
         # The vast majority of the time, a given detector isn't going to detect anything, and while
         # it's good to know that the new and legacy detectors agree on not having found anything,
         # those trivial cases can end up overwhelming the more interesting cases. Splitting them off
         # into their own metric lets us continue to track them (at the standard 10% sample rate)
         # while at the same time reducing the hits to the main comparison metric sufficiently that
         # we can afford to ramp its sample rate up to 100%.
-        if not control_fingerprints and not span_first_fingerprints:
+        if not control_problems and not span_first_problems:
             metrics.incr(
                 "span_first_detectors.empty_result_comparison_skipped", tags={"callsite": grouptype}
             )
@@ -151,9 +141,32 @@ def compare_span_first_problems_to_control_data(
 
         SpanFirstDetectorsRolloutController.compare(
             callsite=grouptype,
-            control_data=control_fingerprints,
-            experimental_data=span_first_fingerprints,
-            is_experimental_data_nullish=not bool(span_first_fingerprints),
+            control_data=control_problems,
+            experimental_data=span_first_problems,
+            is_experimental_data_nullish=not bool(span_first_problems),
             source_of_truth=get_source_of_truth(grouptype),
+            exact_match_comparator=_compare_fingerprint_sets,
+            debug_context={
+                "org_slug": project.organization.slug,
+                "project_id": project.id,
+                "project_slug": project.slug,
+            },
+            data_serializer=lambda problems: [problem.to_dict() for problem in problems],
             metric_sample_rate=1.0,
         )
+
+
+# TODO: Fingerprint parity proves the detectors agree on which problems exist and how they're
+# grouped, but doesn't validate the rest of the `PerformanceProblem` payload (`evidence_data`,
+# `desc`, `offender_span_ids`, `parent_span_ids`, `cause_span_ids`, `evidence_display`). For most
+# detectors these are derived from the same source data as the fingerprint, so divergence is
+# unlikely -- but unlikely isn't impossible, and a mismatch there would mean end users see different
+# issue details despite identical fingerprints. Once the fingerprint metric shows that the
+# fingerprints are reliably matching, extend the comparison to cover these fields before cutover.
+def _compare_fingerprint_sets(
+    control_problems: list[PerformanceProblem], span_first_problems: list[PerformanceProblem]
+) -> bool:
+    control_fingerprints = {problem.fingerprint for problem in control_problems}
+    span_first_fingerprints = {problem.fingerprint for problem in span_first_problems}
+
+    return control_fingerprints == span_first_fingerprints
