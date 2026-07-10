@@ -685,7 +685,7 @@ class StatefulDetectorHandler(
             validated_condition_results: list[DetectorPriorityLevel] = [
                 condition_evaluation.result
                 for condition_evaluation in group_evaluation.result
-                if condition_evaluation.result is not None
+                if condition_evaluation.outcome.triggered
                 and isinstance(condition_evaluation.result, DetectorPriorityLevel)
             ]
 
