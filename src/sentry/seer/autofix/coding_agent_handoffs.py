@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 
 from sentry.models.organization import Organization
+from sentry.models.pullrequest import parse_pull_request_number
 from sentry.seer.autofix.utils import (
     CodingAgentProviderType,
     CodingAgentResult,
@@ -17,6 +18,7 @@ from sentry.seer.autofix.utils import (
 )
 from sentry.seer.endpoints.utils import get_seer_run
 from sentry.seer.models.run import SeerRunCodingAgentHandoff, SeerRunCodingAgentHandoffExtras
+from sentry.seer.pull_requests import _link_pull_request_to_seer_run
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,8 @@ def sync_coding_agent_status(
     agent_url: str | None = None,
     result: CodingAgentResult | None = None,
 ) -> bool:
-    """Update Sentry's own SeerRunCodingAgentHandoff, then Seer's coding agent state.
+    """Update Sentry's own SeerRunCodingAgentHandoff, then Seer's coding agent state,
+    and link the resulting PR (if any) to the handoff's run via SeerRunPullRequest.
 
     Returns whether Seer recognized this ``agent_id`` (mirrors
     ``update_coding_agent_state``'s return value, e.g. for gating PR attribution).
@@ -86,6 +89,36 @@ def sync_coding_agent_status(
             if handoff.provider != CodingAgentProviderType.CURSOR_BACKGROUND_AGENT.value:
                 return False
 
-    return update_coding_agent_state(
+    known_to_seer = update_coding_agent_state(
         agent_id=agent_id, status=status, agent_url=agent_url, result=result
     )
+
+    if handoff is None or not result or not result.pr_url:
+        return known_to_seer
+
+    pr_number = parse_pull_request_number(result.pr_url)
+    link_log_context = {
+        **log_context,
+        "repo_name": result.repo_full_name,
+        "provider": result.repo_provider,
+        "pr_number": pr_number,
+    }
+
+    pull_request = _link_pull_request_to_seer_run(
+        organization=handoff.seer_run.organization,
+        seer_run=handoff.seer_run,
+        repo_name=result.repo_full_name,
+        provider=result.repo_provider,
+        pr_number=pr_number,
+        log_context=link_log_context,
+    )
+    if pull_request is not None:
+        try:
+            handoff.pull_request = pull_request
+            handoff.save(update_fields=["pull_request", "date_updated"])
+        except Exception:
+            logger.exception(
+                "seer.coding_agent_handoff.pr_link_save_failed", extra=link_log_context
+            )
+
+    return known_to_seer

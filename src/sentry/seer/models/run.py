@@ -152,6 +152,12 @@ class SeerRunCodingAgentHandoff(DefaultFieldsModel):
         default=SeerRunCodingAgentHandoffStatus.PENDING,
         db_default=SeerRunCodingAgentHandoffStatus.PENDING,
     )
+    pull_request = FlexibleForeignKey(
+        "sentry.PullRequest",
+        on_delete=models.CASCADE,
+        null=True,
+        related_name="seer_coding_agent_handoffs",
+    )
     # See SeerRunCodingAgentHandoffExtras for the expected shape.
     extras = models.JSONField(db_default={}, default=dict)
 
