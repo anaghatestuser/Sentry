@@ -248,19 +248,19 @@ class PreprodSizeAnalysisDetectorHandler(
             metrics.incr("workflow_engine.detector.skipping_invalid_condition_group")
             return None, None
 
-        condition_evaluation, _ = process_data_condition_group(self.condition_group, value)
-        if not condition_evaluation.outcome.triggered:
+        group_evaluation, _ = process_data_condition_group(self.condition_group, value)
+        if not group_evaluation.outcome.triggered:
             return None, None
 
         priorities = [
-            condition_result.result
-            for condition_result in condition_evaluation.condition_results
-            if isinstance(condition_result.result, DetectorPriorityLevel)
+            condition_evaluation.result
+            for condition_evaluation in group_evaluation.condition_results
+            if isinstance(condition_evaluation.result, DetectorPriorityLevel)
         ]
         if not priorities:
             return None, None
 
-        return condition_evaluation, max(priorities)
+        return group_evaluation, max(priorities)
 
     def _extract_head(self, data_packet: SizeAnalysisDataPacket) -> int:
         measurement = self.detector.config["measurement"]
@@ -321,7 +321,10 @@ class PreprodSizeAnalysisDetectorHandler(
         evidence_data: dict[str, Any] = {
             "detector_id": self.detector.id,
             "value": self.extract_value(data_packet),
-            "conditions": [result.condition.get_snapshot() for result in evaluation.result],
+            "conditions": [
+                condition_evaluation.condition.get_snapshot()
+                for condition_evaluation in evaluation.result
+            ],
             "config": self.detector.config,
         }
         if metadata:

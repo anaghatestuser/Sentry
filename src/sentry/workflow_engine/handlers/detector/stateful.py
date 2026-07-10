@@ -394,6 +394,7 @@ class StatefulDetectorHandler(
         Build the workflow engine specific evidence data.
         This is data that is common to all detectors.
         """
+
         base: dict[str, Any] = {
             "detector_id": self.detector.id,
             "value": evaluation_value,
@@ -401,6 +402,7 @@ class StatefulDetectorHandler(
             "conditions": [
                 condition_evaluation.condition.get_snapshot()
                 for condition_evaluation in group_evaluation.result
+                if condition_evaluation.outcome.triggered
             ],
             "config": self.detector.config,
             "data_sources": self._build_evidence_data_sources(data_packet),
@@ -426,14 +428,20 @@ class StatefulDetectorHandler(
 
             self.state_manager.enqueue_dedupe_update(group_key, dedupe_value)
 
-            condition_results, evaluated_priority = self._evaluation_detector_conditions(
+            detector_trigger_evaluation, evaluated_priority = self._evaluation_detector_conditions(
                 group_data_values[group_key]
             )
 
-            if condition_results is not None and condition_results.logic_result.is_tainted():
+            if (
+                detector_trigger_evaluation is not None
+                and detector_trigger_evaluation.outcome.is_tainted()
+            ):
                 tainted = True
 
-            if condition_results is None or condition_results.logic_result.triggered is False:
+            if (
+                detector_trigger_evaluation is None
+                or detector_trigger_evaluation.outcome.triggered is False
+            ):
                 # Invalid condition result, nothing we can do
                 # Or if we didn't match any conditions in the evaluation
                 continue
@@ -477,7 +485,7 @@ class StatefulDetectorHandler(
             results[group_key] = self._build_detector_evaluation_result(
                 group_key,
                 new_priority,
-                condition_results,
+                detector_trigger_evaluation,
                 data_packet,
                 data_value,
             )
@@ -677,7 +685,7 @@ class StatefulDetectorHandler(
             validated_condition_results: list[DetectorPriorityLevel] = [
                 condition_evaluation.result
                 for condition_evaluation in group_evaluation.result
-                if condition_evaluation.outcome.triggered
+                if condition_evaluation.result is not None
                 and isinstance(condition_evaluation.result, DetectorPriorityLevel)
             ]
 

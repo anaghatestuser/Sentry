@@ -22,4 +22,4 @@ class DataConditionGroupEvaluation(
     - outcome: TriggerResult
     """
 
-    pass
+    result: list[DataConditionEvaluation] = []

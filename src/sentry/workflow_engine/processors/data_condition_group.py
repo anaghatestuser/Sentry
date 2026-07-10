@@ -66,20 +66,11 @@ def evaluate_condition_group_results(
     condition_results: list[DataConditionEvaluation],
     logic_type: DataConditionGroup.Type,
 ) -> DataConditionGroupEvaluation:
-    logic_result = TriggerResult.FALSE
     group_condition_results: list[DataConditionEvaluation] = []
 
-    if logic_type == DataConditionGroup.Type.NONE:
-        # if we get to this point, no conditions were met
-        # because we would have short-circuited
-        logic_result = TriggerResult.none(
-            condition_result.outcome for condition_result in condition_results
-        )
+    # The logic_type DataConditionGroup.Type.NONE is handled by the sentinel value on group_condition_results
 
-        if logic_result.triggered:
-            group_condition_results = None
-
-    elif logic_type == DataConditionGroup.Type.ANY:
+    if logic_type == DataConditionGroup.Type.ANY:
         logic_result = TriggerResult.any(
             condition_result.outcome for condition_result in condition_results
         )

@@ -282,9 +282,9 @@ class TestEvaluateConditionGroupTypeNone(TestEvaluationConditionCase):
                 self.data_condition_group.logic_type,
             )
 
-        assert result.logic_result.triggered is True
-        assert result.logic_result.error == error
-        assert result.condition_results == []
+        assert result.outcome.triggered is True
+        assert result.outcome.error == error
+        assert result.result == []
 
 
 class TestEvaluateConditionGroupWithSlowConditions(TestCase):
@@ -321,11 +321,9 @@ class TestEvaluateConditionGroupWithSlowConditions(TestCase):
             input_value,
         )
 
-        assert group_evaluation.logic_result.triggered is True
-        assert (
-            group_evaluation.condition_results[0].condition.id
-            == expected_condition_result.condition.id
-        )
+        assert group_evaluation.outcome.triggered is True
+        assert isinstance(group_evaluation.result[0], DataConditionEvaluation)
+        assert group_evaluation.result[0].condition.id == expected_condition_result.condition.id
         assert remaining_conditions == [self.slow_condition]
 
     def test_basic_only_slow_conditions(self) -> None:
@@ -335,8 +333,8 @@ class TestEvaluateConditionGroupWithSlowConditions(TestCase):
             10,
         )
 
-        assert group_evaluation.logic_result.triggered is False
-        assert group_evaluation.condition_results == []
+        assert group_evaluation.outcome.triggered is False
+        assert group_evaluation.result == []
         assert remaining_conditions == [self.slow_condition]
 
     def test_short_circuit_with_all(self) -> None:
@@ -345,8 +343,8 @@ class TestEvaluateConditionGroupWithSlowConditions(TestCase):
             1,
         )
 
-        assert group_evaluation.logic_result.triggered is False
-        assert group_evaluation.condition_results == []
+        assert group_evaluation.outcome.triggered is False
+        assert group_evaluation.result == []
         assert remaining_conditions == []
 
     def test_short_circuit_with_any(self) -> None:
@@ -357,9 +355,13 @@ class TestEvaluateConditionGroupWithSlowConditions(TestCase):
             input_value,
         )
 
-        assert group_evaluation.logic_result.triggered is True
-        assert group_evaluation.condition_results == [
-            DataConditionEvaluation(condition=self.data_condition, result=True, value=input_value)
+        assert group_evaluation.outcome.triggered is True
+        assert group_evaluation.result == [
+            DataConditionEvaluation(
+                condition=self.data_condition,
+                result=True,
+                value=input_value,
+            )
         ]
         assert remaining_conditions == []
 

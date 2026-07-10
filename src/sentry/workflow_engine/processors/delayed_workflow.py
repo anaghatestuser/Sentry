@@ -651,7 +651,7 @@ def get_groups_to_fire(
                 workflow_env,
                 condition_group_results,
             )
-            when_result = when_group.logic_result
+            when_result = when_group.outcome
             if not when_result.triggered:
                 # If we're not triggering, all action-y if conditions need to be treated
                 # as tainted or not based on the when condition result.
@@ -676,15 +676,17 @@ def get_groups_to_fire(
                     workflow_env,
                     condition_group_results,
                 )
-                if_result = when_result & if_group.logic_result
+                if_result = when_result & if_group.outcome
+
                 if if_result.is_tainted():
                     tainted += 1
                 else:
                     untainted += 1
+
                 if if_result.triggered:
                     groups_to_fire[group_id].add(dcg)
                     if_dcg_passed[workflow_id][group_id][dcg.id] = [
-                        pc.condition.id for pc in if_group.condition_results
+                        pc.condition.id for pc in if_group.result
                     ]
                 else:
                     if_dcg_failed[workflow_id][group_id].append(dcg.id)
@@ -696,6 +698,7 @@ def get_groups_to_fire(
                     tainted += 1
                 else:
                     untainted += 1
+
                 groups_to_fire[group_id].add(dcg)
                 if_dcg_passed[workflow_id][group_id][dcg.id] = [
                     c.id for c in dcg_to_slow_conditions.get(dcg.id, [])
