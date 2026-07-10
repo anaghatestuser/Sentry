@@ -1,0 +1,495 @@
+import {useMemo, useRef, useState} from 'react';
+import styled from '@emotion/styled';
+import {useMutation} from '@tanstack/react-query';
+import Papa from 'papaparse';
+
+import {Button} from '@sentry/scraps/button';
+import {CompactSelect} from '@sentry/scraps/compactSelect';
+import {Input} from '@sentry/scraps/input';
+import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
+
+import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {ConfigStore} from 'sentry/stores/configStore';
+import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {fetchMutation, useApiQuery} from 'sentry/utils/queryClient';
+
+import {PageHeader} from 'admin/components/pageHeader';
+
+// Categories that can carry recurring EVENT credits. Mirrors
+// CreditType.data_types() in getsentry/models/recurringcredit.py, keyed by the
+// category's name_singular from /billing-config/.
+const GIFTABLE_CATEGORIES = new Set([
+  'error',
+  'transaction',
+  'span',
+  'profile_duration',
+  'profile_duration_ui',
+  'attachment',
+  'replay',
+  'log_byte',
+  'seer_user',
+  'trace_metric_byte',
+]);
+
+const MAX_ORGS = 1000;
+
+interface CategoryInfo {
+  api_name: string;
+  billed_category: number | null;
+  display_name: string;
+  name: string;
+  name_singular: string;
+  order: number;
+}
+
+interface BillingConfig {
+  category_info: Record<string, CategoryInfo>;
+}
+
+interface TargetOrg {
+  amount?: number;
+  id?: number;
+  slug?: string;
+}
+
+interface ResultRow {
+  code: string | null;
+  creditId: number | null;
+  id: number | null;
+  periodEnd: string | null;
+  periodStart: string | null;
+  slug: string | null;
+  status: string;
+}
+
+function parseOrgTokens(raw: string): TargetOrg[] {
+  return raw
+    .split(/[\s,]+/)
+    .map(token => token.trim())
+    .filter(token => token.length > 0)
+    .map(token => (/^\d+$/.test(token) ? {id: Number(token)} : {slug: token}));
+}
+
+function parseOrgCsv(text: string): {error: string | null; orgs: TargetOrg[]} {
+  const parsed = Papa.parse<Record<string, string>>(text, {
+    header: true,
+    skipEmptyLines: true,
+    transformHeader: header => header.trim().toLowerCase(),
+  });
+  if (parsed.errors.length > 0) {
+    return {error: `CSV parse error: ${parsed.errors[0]!.message}`, orgs: []};
+  }
+  const fields = parsed.meta.fields ?? [];
+  if (!fields.includes('org_id') && !fields.includes('org_slug')) {
+    return {error: 'CSV must have an org_id and/or org_slug column.', orgs: []};
+  }
+  const orgs: TargetOrg[] = [];
+  for (const row of parsed.data) {
+    const org: TargetOrg = {};
+    const id = row.org_id?.trim();
+    const slug = row.org_slug?.trim();
+    const amount = row.amount?.trim();
+    if (id) {
+      if (!/^\d+$/.test(id)) {
+        return {error: `Invalid org_id: ${id}`, orgs: []};
+      }
+      org.id = Number(id);
+    }
+    if (slug) {
+      org.slug = slug;
+    }
+    if (amount) {
+      if (!/^\d+$/.test(amount)) {
+        return {error: `Invalid amount: ${amount}`, orgs: []};
+      }
+      org.amount = Number(amount);
+    }
+    if (org.id !== undefined || org.slug !== undefined) {
+      orgs.push(org);
+    }
+  }
+  return {error: null, orgs};
+}
+
+function mergeOrgs(csvOrgs: TargetOrg[], tokenOrgs: TargetOrg[]): TargetOrg[] {
+  const seen = new Set<string>();
+  const merged: TargetOrg[] = [];
+  for (const org of [...csvOrgs, ...tokenOrgs]) {
+    const key = `${org.id ?? ''}|${org.slug ?? ''}|${org.amount ?? ''}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(org);
+    }
+  }
+  return merged;
+}
+
+function downloadResultsCsv(results: ResultRow[]) {
+  const csv = Papa.unparse(
+    results.map(row => ({
+      org_id: row.id ?? '',
+      org_slug: row.slug ?? '',
+      status: row.status,
+      code: row.code ?? '',
+      period_start: row.periodStart ?? '',
+      period_end: row.periodEnd ?? '',
+      credit_id: row.creditId ?? '',
+    }))
+  );
+  const blob = new Blob([csv], {type: 'text/csv'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'gift-recurring-credits-results.csv';
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+export function GiftRecurringCredits() {
+  const [dataCategory, setDataCategory] = useState('replay');
+  const [amount, setAmount] = useState<number | null>(null);
+  const [billingPeriods, setBillingPeriods] = useState(3);
+  const [orgTokens, setOrgTokens] = useState('');
+  const [csvOrgs, setCsvOrgs] = useState<TargetOrg[]>([]);
+  const [csvFileName, setCsvFileName] = useState<string | null>(null);
+  const [ticketUrl, setTicketUrl] = useState('');
+  const [notes, setNotes] = useState('');
+  const [dryRun, setDryRun] = useState(true);
+  const [results, setResults] = useState<ResultRow[] | null>(null);
+  const inputFileRef = useRef<HTMLInputElement>(null);
+
+  const userPermissions = ConfigStore.get('user')?.permissions;
+  const hasBillingAdmin = !!userPermissions?.has?.('billing.admin');
+
+  const {data: billingConfig} = useApiQuery<BillingConfig>(
+    [getApiUrl('/billing-config/')],
+    {staleTime: Infinity}
+  );
+
+  const categoryOptions = useMemo(() => {
+    if (!billingConfig) {
+      return [];
+    }
+    return Object.entries(billingConfig.category_info)
+      .filter(
+        ([key, info]) =>
+          info.billed_category !== null &&
+          Number(key) === info.billed_category &&
+          GIFTABLE_CATEGORIES.has(info.name_singular)
+      )
+      .sort(([, a], [, b]) => a.order - b.order)
+      .map(([, info]) => ({
+        label: info.display_name,
+        value: info.name_singular,
+      }));
+  }, [billingConfig]);
+
+  const orgs = useMemo(
+    () => mergeOrgs(csvOrgs, parseOrgTokens(orgTokens)),
+    [csvOrgs, orgTokens]
+  );
+
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    const {error, orgs: parsedOrgs} = parseOrgCsv(await file.text());
+    if (error) {
+      addErrorMessage(error);
+      return;
+    }
+    setCsvOrgs(parsedOrgs);
+    setCsvFileName(file.name);
+  };
+
+  const {mutate, isPending} = useMutation({
+    mutationFn: () => {
+      return fetchMutation<{results: ResultRow[]}>({
+        url: '/_admin/gift-recurring-credits/',
+        method: 'POST',
+        data: {
+          orgs,
+          dataCategory,
+          amount,
+          billingPeriods,
+          ticketUrl,
+          notes,
+          dryRun,
+        },
+      });
+    },
+    onSuccess: response => {
+      setResults(response.results);
+      const errors = response.results.filter(row => row.status === 'error').length;
+      if (errors > 0) {
+        addErrorMessage(
+          `${dryRun ? 'Dry run' : 'Gifting'} finished: ${errors} of ${response.results.length} orgs failed.`
+        );
+      } else {
+        addSuccessMessage(
+          dryRun
+            ? `Dry run passed for ${response.results.length} orgs.`
+            : `Gifted recurring credits to ${response.results.length} orgs.`
+        );
+      }
+    },
+    onError: () => {
+      addErrorMessage('Gift recurring credits request failed.');
+    },
+  });
+
+  const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    mutate();
+  };
+
+  const canSubmit =
+    hasBillingAdmin &&
+    !isPending &&
+    orgs.length > 0 &&
+    orgs.length <= MAX_ORGS &&
+    amount !== null &&
+    amount > 0 &&
+    billingPeriods >= 1 &&
+    billingPeriods <= 24 &&
+    ticketUrl.trim().length > 0 &&
+    notes.trim().length > 0;
+
+  return (
+    <div>
+      <PageHeader title="Gift Recurring Credits" />
+      {!hasBillingAdmin && <Warning>Requires billing admin permissions.</Warning>}
+      <Column onSubmit={handleSubmit}>
+        <p>
+          Gift free volume for a data category to one or more organizations. The gift
+          applies immediately to the current on-demand billing period and is re-granted at
+          the start of each following period for the chosen number of periods. Legacy
+          billing only: organizations on the billing platform are refused.
+        </p>
+        <CompactSelect
+          trigger={triggerProps => (
+            <OverlayTrigger.Button {...triggerProps} prefix="Data Category" />
+          )}
+          value={dataCategory}
+          options={categoryOptions}
+          onChange={option => setDataCategory(option.value)}
+        />
+        <label htmlFor="amount">
+          Amount per billing period (in the category's base unit — events, bytes, or
+          milliseconds):
+        </label>
+        <NarrowInput
+          type="number"
+          id="amount"
+          name="amount"
+          min={1}
+          value={amount === null ? '' : amount}
+          onChange={e => setAmount(e.target.value === '' ? null : Number(e.target.value))}
+          placeholder="5000"
+        />
+        <label htmlFor="billingPeriods">
+          Billing periods (monthly on-demand cycles, counting the current one):
+        </label>
+        <NarrowInput
+          type="number"
+          id="billingPeriods"
+          name="billingPeriods"
+          min={1}
+          max={24}
+          value={billingPeriods}
+          onChange={e => setBillingPeriods(Number(e.target.value))}
+        />
+        <label htmlFor="orgs">
+          Target organizations (ids and/or slugs, separated by commas or newlines —
+          numeric tokens are treated as org ids):
+        </label>
+        <OrgTextarea
+          id="orgs"
+          name="orgs"
+          rows={4}
+          value={orgTokens}
+          onChange={e => setOrgTokens(e.target.value)}
+          placeholder={'12345\nacme-corp'}
+        />
+        <UploadRow>
+          <UploadInput
+            name="csv"
+            type="file"
+            aria-label="csv-upload"
+            accept=".csv"
+            ref={inputFileRef}
+            onChange={handleFileChange}
+            hidden
+          />
+          <Button size="xs" onClick={() => inputFileRef.current?.click()}>
+            Upload CSV
+          </Button>
+          {csvFileName ? (
+            <span>
+              {csvFileName}: {csvOrgs.length} orgs{' '}
+              <Button
+                size="xs"
+                variant="link"
+                aria-label="clear-csv"
+                onClick={() => {
+                  setCsvOrgs([]);
+                  setCsvFileName(null);
+                  if (inputFileRef.current) {
+                    inputFileRef.current.value = '';
+                  }
+                }}
+              >
+                clear
+              </Button>
+            </span>
+          ) : (
+            <UploadHint>
+              CSV with an <code>org_id</code> and/or <code>org_slug</code> column (org id
+              wins when both are set) and an optional per-org <code>amount</code>{' '}
+              override.
+            </UploadHint>
+          )}
+        </UploadRow>
+        <OrgCount>
+          {orgs.length} unique target org{orgs.length === 1 ? '' : 's'}
+          {orgs.length > MAX_ORGS ? ` — maximum is ${MAX_ORGS}` : ''}
+        </OrgCount>
+        <label htmlFor="ticketUrl">Ticket URL:</label>
+        <Input
+          type="url"
+          id="ticketUrl"
+          name="ticketUrl"
+          value={ticketUrl}
+          onChange={e => setTicketUrl(e.target.value)}
+          placeholder="https://sentry.zendesk.com/agent/tickets/…"
+        />
+        <label htmlFor="notes">Notes:</label>
+        <OrgTextarea
+          id="notes"
+          name="notes"
+          rows={2}
+          value={notes}
+          onChange={e => setNotes(e.target.value)}
+          placeholder="Why these orgs are being gifted"
+        />
+        <CheckboxRow>
+          <input
+            type="checkbox"
+            id="dryRun"
+            name="dryRun"
+            checked={dryRun}
+            onChange={e => setDryRun(e.target.checked)}
+          />
+          <label htmlFor="dryRun">
+            Dry run (validate and preview per-org results without creating credits)
+          </label>
+        </CheckboxRow>
+        <Button variant="primary" type="submit" disabled={!canSubmit}>
+          {dryRun ? 'Run Dry Run' : 'Gift Credits'}
+        </Button>
+      </Column>
+      {results && (
+        <ResultsSection data-test-id="results">
+          <h4>Results</h4>
+          <Button size="xs" onClick={() => downloadResultsCsv(results)}>
+            Download results CSV
+          </Button>
+          <ResultsTable>
+            <thead>
+              <tr>
+                <th>Org ID</th>
+                <th>Org Slug</th>
+                <th>Status</th>
+                <th>Code</th>
+                <th>Period Start</th>
+                <th>Period End</th>
+                <th>Credit ID</th>
+              </tr>
+            </thead>
+            <tbody>
+              {results.map((row, index) => (
+                <tr key={index}>
+                  <td>{row.id ?? '—'}</td>
+                  <td>{row.slug ?? '—'}</td>
+                  <td>{row.status}</td>
+                  <td>{row.code ?? '—'}</td>
+                  <td>{row.periodStart ?? '—'}</td>
+                  <td>{row.periodEnd ?? '—'}</td>
+                  <td>{row.creditId ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </ResultsTable>
+        </ResultsSection>
+      )}
+    </div>
+  );
+}
+
+const Column = styled('form')`
+  display: flex;
+  flex-direction: column;
+  gap: ${p => p.theme.space.md};
+
+  > * {
+    margin: 0;
+  }
+  > button {
+    width: fit-content;
+  }
+`;
+
+const Warning = styled('p')`
+  color: ${p => p.theme.tokens.content.danger};
+  font-weight: bold;
+`;
+
+const NarrowInput = styled(Input)`
+  width: 200px;
+`;
+
+const OrgTextarea = styled('textarea')`
+  font-family: ${p => p.theme.font.family.mono};
+  padding: ${p => p.theme.space.sm};
+`;
+
+const UploadInput = styled('input')`
+  position: absolute;
+  opacity: 0;
+`;
+
+const UploadRow = styled('div')`
+  display: flex;
+  align-items: center;
+  gap: ${p => p.theme.space.md};
+`;
+
+const UploadHint = styled('span')`
+  font-size: ${p => p.theme.font.size.sm};
+`;
+
+const OrgCount = styled('div')`
+  font-size: ${p => p.theme.font.size.sm};
+`;
+
+const CheckboxRow = styled('div')`
+  display: flex;
+  align-items: center;
+  gap: ${p => p.theme.space.sm};
+`;
+
+const ResultsSection = styled('div')`
+  margin-top: ${p => p.theme.space.xl};
+`;
+
+const ResultsTable = styled('table')`
+  width: 100%;
+  margin-top: ${p => p.theme.space.md};
+
+  th,
+  td {
+    padding: ${p => p.theme.space.xs} ${p => p.theme.space.md};
+    text-align: left;
+  }
+`;
