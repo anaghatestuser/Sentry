@@ -254,7 +254,7 @@ class PreprodSizeAnalysisDetectorHandler(
 
         priorities = [
             condition_evaluation.result
-            for condition_evaluation in group_evaluation.condition_results
+            for condition_evaluation in group_evaluation.result
             if isinstance(condition_evaluation.result, DetectorPriorityLevel)
         ]
         if not priorities:

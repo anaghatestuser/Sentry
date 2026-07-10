@@ -124,7 +124,6 @@ def evaluate_data_conditions(
 
             if logic_type == DataConditionGroup.Type.NONE:
                 return DataConditionGroupEvaluation(
-                    result=None,
                     error=condition_evaluation.error,
                 )
 

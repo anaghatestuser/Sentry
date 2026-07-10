@@ -507,9 +507,9 @@ class StatefulDetectorHandler(
 
         evidence_data = {
             **self._build_workflow_engine_evidence_data(
-                evaluation_result=group_evaluation,
-                data_packet=data_packet,
-                evaluation_value=evaluation_value,
+                group_evaluation,
+                data_packet,
+                evaluation_value,
             ),
             **self.build_detector_evidence_data(
                 group_evaluation,
