@@ -20,8 +20,8 @@ from sentry.workflow_engine.handlers.detector.base import (
     GroupedDetectorEvaluationResult,
 )
 from sentry.workflow_engine.models import DataPacket
+from sentry.workflow_engine.processors import DataConditionGroupEvaluation
 from sentry.workflow_engine.processors.data_condition_group import (
-    ProcessedDataConditionGroup,
     process_data_condition_group,
 )
 from sentry.workflow_engine.types import (
@@ -106,7 +106,7 @@ def _build_identifier_prefix(metadata: SizeAnalysisMetadata | None) -> str:
 
 def _build_evidence_text(
     detector_config: dict[str, Any],
-    evaluation_result: ProcessedDataConditionGroup,
+    evaluation: DataConditionGroupEvaluation,
     data_packet: SizeAnalysisDataPacket,
     platform: str,
 ) -> str:
@@ -124,8 +124,8 @@ def _build_evidence_text(
 
     # Threshold: type > value
     threshold_part = ""
-    if evaluation_result.condition_results:
-        condition = evaluation_result.condition_results[0].condition
+    if evaluation.result:
+        condition = evaluation.result[0].condition
         threshold_label = _THRESHOLD_TYPE_LABELS.get(threshold_type, threshold_type)
 
         if threshold_type == "relative_diff":
@@ -243,13 +243,13 @@ class PreprodSizeAnalysisDetectorHandler(
 
     def _evaluate_conditions(
         self, value: SizeAnalysisEvaluation
-    ) -> tuple[ProcessedDataConditionGroup | None, DetectorPriorityLevel | None]:
+    ) -> tuple[DataConditionGroupEvaluation | None, DetectorPriorityLevel | None]:
         if not self.condition_group:
             metrics.incr("workflow_engine.detector.skipping_invalid_condition_group")
             return None, None
 
         condition_evaluation, _ = process_data_condition_group(self.condition_group, value)
-        if not condition_evaluation.logic_result.triggered:
+        if not condition_evaluation.outcome.triggered:
             return None, None
 
         priorities = [
@@ -300,7 +300,7 @@ class PreprodSizeAnalysisDetectorHandler(
 
     def create_occurrence(
         self,
-        evaluation_result: ProcessedDataConditionGroup,
+        evaluation: DataConditionGroupEvaluation,
         data_packet: SizeAnalysisDataPacket,
         priority: DetectorPriorityLevel,
     ) -> tuple[DetectorOccurrence, dict[str, Any]]:
@@ -321,9 +321,7 @@ class PreprodSizeAnalysisDetectorHandler(
         evidence_data: dict[str, Any] = {
             "detector_id": self.detector.id,
             "value": self.extract_value(data_packet),
-            "conditions": [
-                result.condition.get_snapshot() for result in evaluation_result.condition_results
-            ],
+            "conditions": [result.condition.get_snapshot() for result in evaluation.result],
             "config": self.detector.config,
         }
         if metadata:
@@ -359,7 +357,7 @@ class PreprodSizeAnalysisDetectorHandler(
                     tags["git.pr_number"] = str(commit_comparison.pr_number)
 
         evidence_text = _build_evidence_text(
-            self.detector.config, evaluation_result, data_packet, platform
+            self.detector.config, evaluation, data_packet, platform
         )
 
         occurrence = DetectorOccurrence(
