@@ -11,7 +11,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from django.db import router, transaction
+from django.db import IntegrityError, router, transaction
 from django.db.models import F
 
 from sentry import features, quotas
@@ -90,6 +90,66 @@ def should_increment_contributor_seat(
     )
 
 
+def get_canonical_contributor(
+    *,
+    organization_id: int,
+    integration: RpcIntegration,
+    external_identifier: str,
+) -> OrganizationContributors | None:
+    """
+    TODO(CW-1539): Replace with get() after the contributor deduplication
+    migration has completed.
+    """
+    return (
+        OrganizationContributors.objects.filter(
+            organization_id=organization_id,
+            provider=integration.provider,
+            hostname=instance_hostname(integration),
+            external_identifier=external_identifier,
+        )
+        .order_by("id")
+        .first()
+    )
+
+
+def _get_or_create_contributor(
+    *,
+    organization: Organization,
+    integration: RpcIntegration,
+    external_identifier: str,
+    alias: str | None,
+) -> OrganizationContributors:
+    """
+    TODO(CW-1539): Replace with get_or_create() after the contributor deduplication
+    migration has completed.
+    """
+    if contributor := get_canonical_contributor(
+        organization_id=organization.id,
+        integration=integration,
+        external_identifier=external_identifier,
+    ):
+        return contributor
+
+    try:
+        return OrganizationContributors.objects.create(
+            organization_id=organization.id,
+            integration_id=integration.id,
+            external_identifier=external_identifier,
+            provider=integration.provider,
+            hostname=instance_hostname(integration),
+            alias=alias,
+        )
+    except IntegrityError:
+        contributor = get_canonical_contributor(
+            organization_id=organization.id,
+            integration=integration,
+            external_identifier=external_identifier,
+        )
+        if not contributor:
+            raise
+        return contributor
+
+
 def track_contributor_seat(
     *,
     organization: Organization,
@@ -100,15 +160,11 @@ def track_contributor_seat(
     logs_extra: Mapping[str, Any] | None = None,
 ) -> None:
     """Informational logging for the legacy seat-charging path."""
-    contributor, _ = OrganizationContributors.objects.get_or_create(
-        organization_id=organization.id,
-        integration_id=integration.id,
+    contributor = _get_or_create_contributor(
+        organization=organization,
+        integration=integration,
         external_identifier=str(user_id),
-        defaults={
-            "alias": user_username,
-            "provider": integration.provider,
-            "hostname": instance_hostname(integration),
-        },
+        alias=user_username,
     )
 
     if not should_increment_contributor_seat(organization, repo, contributor):
@@ -146,15 +202,11 @@ def record_contributor_action(
     tags: Mapping[str, Any] | None = None,
 ) -> None:
     """Seed a contributor and record the contributor's PR-opened action."""
-    contributor, _ = OrganizationContributors.objects.get_or_create(
-        organization_id=organization.id,
-        integration_id=integration.id,
+    contributor = _get_or_create_contributor(
+        organization=organization,
+        integration=integration,
         external_identifier=str(user_id),
-        defaults={
-            "alias": user_username,
-            "provider": integration.provider,
-            "hostname": instance_hostname(integration),
-        },
+        alias=user_username,
     )
 
     if not is_opened or not should_increment_contributor_seat(organization, repo, contributor):
