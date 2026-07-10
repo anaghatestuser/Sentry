@@ -404,6 +404,18 @@ export function GiftRecurringCredits() {
             setBillingPeriods(e.target.value === '' ? null : Number(e.target.value))
           }
         />
+        <CheckboxRow>
+          <input
+            type="checkbox"
+            id="skipCurrentPeriod"
+            name="skipCurrentPeriod"
+            checked={skipCurrentPeriod}
+            onChange={e => setSkipCurrentPeriod(e.target.checked)}
+          />
+          <label htmlFor="skipCurrentPeriod">
+            Skip the current billing period (start at the next period instead of now)
+          </label>
+        </CheckboxRow>
         {schedule && (
           <PreviewBox data-test-id="schedule-preview">
             <PreviewSummary>
@@ -516,18 +528,6 @@ export function GiftRecurringCredits() {
           onChange={e => setNotes(e.target.value)}
           placeholder="Why these orgs are being gifted"
         />
-        <CheckboxRow>
-          <input
-            type="checkbox"
-            id="skipCurrentPeriod"
-            name="skipCurrentPeriod"
-            checked={skipCurrentPeriod}
-            onChange={e => setSkipCurrentPeriod(e.target.checked)}
-          />
-          <label htmlFor="skipCurrentPeriod">
-            Skip the current billing period (start at the next period instead of now)
-          </label>
-        </CheckboxRow>
         <CheckboxRow>
           <input
             type="checkbox"
