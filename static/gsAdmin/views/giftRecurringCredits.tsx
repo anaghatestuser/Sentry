@@ -174,6 +174,7 @@ export function GiftRecurringCredits() {
   const [ticketUrl, setTicketUrl] = useState('');
   const [notes, setNotes] = useState('');
   const [dryRun, setDryRun] = useState(true);
+  const [skipCurrentPeriod, setSkipCurrentPeriod] = useState(false);
   const [results, setResults] = useState<ResultRow[] | null>(null);
   const inputFileRef = useRef<HTMLInputElement>(null);
   const cells = getCells();
@@ -231,23 +232,28 @@ export function GiftRecurringCredits() {
     ) {
       return null;
     }
-    const row = (index: number) => ({
-      key: index,
-      when:
-        index === 0
-          ? 'This billing period'
-          : index === 1
-            ? 'Next billing period'
-            : `About ${index} months from now`,
-      detail:
-        index === 0
-          ? 'starts now, applied immediately'
-          : index === billingPeriods - 1
-            ? 'the last gifted period'
-            : index === 1
-              ? 'about 1 month from now'
+    // When the current period is skipped, every gifted period sits one month
+    // further out (the first gift is the next period, not this one).
+    const row = (index: number) => {
+      const monthsOut = skipCurrentPeriod ? index + 1 : index;
+      return {
+        key: index,
+        when:
+          monthsOut === 0
+            ? 'This billing period'
+            : monthsOut === 1
+              ? 'Next billing period'
+              : `About ${monthsOut} months from now`,
+        detail:
+          index === 0
+            ? skipCurrentPeriod
+              ? 'the first gifted period'
+              : 'starts now, applied immediately'
+            : index === billingPeriods - 1
+              ? 'the last gifted period'
               : '',
-    });
+      };
+    };
     // Keep the list short for large gifts: show the first few periods and the
     // last, with an honest count of what's collapsed in between.
     if (billingPeriods <= 5) {
@@ -262,7 +268,7 @@ export function GiftRecurringCredits() {
       hiddenCount: billingPeriods - 4,
       tailRow: row(billingPeriods - 1),
     };
-  }, [billingPeriods]);
+  }, [billingPeriods, skipCurrentPeriod]);
 
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -292,6 +298,7 @@ export function GiftRecurringCredits() {
           dataCategory,
           amount: Math.round((amount ?? 0) * multiplier),
           billingPeriods,
+          skipCurrentPeriod,
           ticketUrl,
           notes,
           dryRun,
@@ -404,9 +411,9 @@ export function GiftRecurringCredits() {
               {billingPeriods === 1 ? '' : 's'}.
             </PreviewSummary>
             <PreviewNote>
-              The current billing period is already in progress — the organization gets
-              the full amount for it right away, then again when each of the periods below
-              begins.
+              {skipCurrentPeriod
+                ? 'The current billing period is skipped — the first grant lands when the next billing period begins, then again at the start of each period below.'
+                : 'The current billing period is already in progress — the organization gets the full amount for it right away, then again when each of the periods below begins.'}
             </PreviewNote>
             <PreviewList>
               {schedule.rows.map(row => (
@@ -509,6 +516,18 @@ export function GiftRecurringCredits() {
           onChange={e => setNotes(e.target.value)}
           placeholder="Why these orgs are being gifted"
         />
+        <CheckboxRow>
+          <input
+            type="checkbox"
+            id="skipCurrentPeriod"
+            name="skipCurrentPeriod"
+            checked={skipCurrentPeriod}
+            onChange={e => setSkipCurrentPeriod(e.target.checked)}
+          />
+          <label htmlFor="skipCurrentPeriod">
+            Skip the current billing period (start at the next period instead of now)
+          </label>
+        </CheckboxRow>
         <CheckboxRow>
           <input
             type="checkbox"
