@@ -48,7 +48,10 @@ import {
   isRowVisibleInVirtualStream,
   useVirtualStreaming,
 } from 'sentry/views/explore/logs/useVirtualStreaming';
-import {getTimeBasedSortBy} from 'sentry/views/explore/logs/utils';
+import {
+  getTimeBasedSortBy,
+  logTimestampPreciseToBigInt,
+} from 'sentry/views/explore/logs/utils';
 import {
   useQueryParamsCursor,
   useQueryParamsFields,
@@ -83,8 +86,10 @@ function useLogsApiOptions({
   limit,
   referrer,
   highFidelity,
+  highAccuracy,
 }: {
   referrer: string;
+  highAccuracy?: boolean;
   highFidelity?: boolean;
   limit?: number;
 }) {
@@ -141,7 +146,11 @@ function useLogsApiOptions({
     orderby,
     per_page: limit ? limit : undefined,
     referrer,
-    sampling: highFidelity ? SAMPLING_MODE.FLEX_TIME : SAMPLING_MODE.NORMAL,
+    sampling: highFidelity
+      ? SAMPLING_MODE.FLEX_TIME
+      : highAccuracy
+        ? SAMPLING_MODE.HIGH_ACCURACY
+        : SAMPLING_MODE.NORMAL,
     caseInsensitive: caseInsensitive ? '1' : undefined,
     truncate,
   };
@@ -176,15 +185,18 @@ function useLogsApiOptions({
 export function useLogsApiOptionsWithInfinite({
   referrer,
   autoRefresh,
+  highAccuracy,
   highFidelity,
 }: {
   autoRefresh: boolean;
   referrer: string;
+  highAccuracy?: boolean;
   highFidelity?: boolean;
 }) {
   const {infiniteApiOptions, eventView, pageFiltersReady} = useLogsApiOptions({
     limit: autoRefresh ? QUERY_PAGE_LIMIT_WITH_AUTO_REFRESH : QUERY_PAGE_LIMIT,
     referrer,
+    highAccuracy,
     highFidelity,
   });
   return {
@@ -254,21 +266,21 @@ function getPageParam(
       return pageParam;
     }
 
-    let firstTimestamp: bigint;
-    let lastTimestamp: bigint;
-    try {
-      firstTimestamp = BigInt(firstRow[OurLogKnownFieldKey.TIMESTAMP_PRECISE]);
-      lastTimestamp = BigInt(lastRow[OurLogKnownFieldKey.TIMESTAMP_PRECISE]);
-    } catch {
-      logger.warn('No timestamp precise found for log row, using timestamp instead', {
+    const firstTimestamp = logTimestampPreciseToBigInt(
+      firstRow[OurLogKnownFieldKey.TIMESTAMP_PRECISE],
+      firstRow[OurLogKnownFieldKey.TIMESTAMP]
+    );
+    const lastTimestamp = logTimestampPreciseToBigInt(
+      lastRow[OurLogKnownFieldKey.TIMESTAMP_PRECISE],
+      lastRow[OurLogKnownFieldKey.TIMESTAMP]
+    );
+    if (firstTimestamp === null || lastTimestamp === null) {
+      logger.warn('No usable timestamp for log row, stopping pagination', {
         logId: firstRow[OurLogKnownFieldKey.ID],
         timestamp: firstRow[OurLogKnownFieldKey.TIMESTAMP],
         timestampPrecise: firstRow[OurLogKnownFieldKey.TIMESTAMP_PRECISE],
       });
-      firstTimestamp =
-        BigInt(new Date(firstRow[OurLogKnownFieldKey.TIMESTAMP]).getTime()) * 1_000_000n;
-      lastTimestamp =
-        BigInt(new Date(lastRow[OurLogKnownFieldKey.TIMESTAMP]).getTime()) * 1_000_000n;
+      return pageParam;
     }
 
     const logId = isGetPreviousPage
@@ -293,6 +305,12 @@ function getPageParam(
   };
 }
 
+// `timestamp_precise` round-trips through a JS number, so a nanosecond timestamp
+// loses precision (its float ULP is ~256ns near the current epoch). 1µs comfortably
+// exceeds that rounding error while staying far below typical log spacing, so a seek
+// anchor padded by this includes the target without pulling in unrelated rows.
+const SEEK_ANCHOR_TOLERANCE_NS = 1000n;
+
 /**
  * Creates an initial page param for autoRefresh mode that enforces the MAX_LOG_INGEST_DELAY condition.
  * This ensures the first page query filters for logs older than Date.now() - MAX_LOG_INGEST_DELAY
@@ -300,13 +318,44 @@ function getPageParam(
  */
 function getInitialPageParam(
   autoRefresh: boolean,
-  sortBys: readonly Sort[]
+  sortBys: readonly Sort[],
+  anchorTimestampPrecise?: bigint | null
 ): LogPageParam {
+  const sortBy = getTimeBasedSortBy(sortBys);
+
+  // When seeking to a specific log (e.g. "View in table" on a pinned row that
+  // isn't in the loaded window), anchor the first page at its precise timestamp
+  // so the row and its temporal neighbors load directly instead of paging there.
+  if (anchorTimestampPrecise !== null && anchorTimestampPrecise !== undefined) {
+    if (!sortBy) {
+      // Only sort by timestamp precise is supported for infinite queries.
+      return null;
+    }
+    // `timestamp_precise` is serialized as a JS number, so a nanosecond value loses
+    // its low digits when parsed and the anchor can land just past the target —
+    // which the boundary then excludes (`>=` for asc, `<=` for desc), so the target
+    // never enters the window. Nudge the boundary outward (the side the comparison
+    // keeps) by more than the float rounding error so the target is always inside.
+    const anchorWithTolerance =
+      sortBy.kind === 'asc'
+        ? anchorTimestampPrecise - SEEK_ANCHOR_TOLERANCE_NS
+        : anchorTimestampPrecise + SEEK_ANCHOR_TOLERANCE_NS;
+    return {
+      logId: '',
+      timestampPrecise: anchorWithTolerance,
+      sortByDirection: sortBy.kind,
+      indexFromInitialPage: 0,
+      querySortDirection: undefined,
+      // A seek is a point-in-time window, not live-tail: keep the ingest-delay cap off
+      // so a recent target within the ingest window isn't filtered out of its own page.
+      autoRefresh: false,
+    };
+  }
+
   if (!autoRefresh) {
     return null;
   }
 
-  const sortBy = getTimeBasedSortBy(sortBys);
   if (!sortBy) {
     // Only sort by timestamp precise is supported for infinite queries.
     return null;
@@ -440,15 +489,74 @@ export function useInfiniteLogsQuery({
   // disable high fidelity mode.
   highFidelity = autoRefreshHasInitialized ? false : highFidelity;
 
+  // A transient seek target for "View in table". While an anchor is active we
+  // run the query in timestamp-window mode (high fidelity OFF): high fidelity
+  // paginates by Link cursors, which cannot move to rows newer than the anchor's
+  // `timestamp_precise:<=T` filter, so the anchored window would be one-directional
+  // (no scrolling up). The timestamp-window path issues a fresh `>=T` query for the
+  // previous page, so the anchored window can be paged in both directions.
+  const [seekAnchor, setSeekAnchor] = useState<{
+    baseQuerySignature: string;
+    timestampPrecise: bigint;
+  } | null>(null);
+  const anchorTimestampPrecise = seekAnchor?.timestampPrecise ?? null;
+  const effectiveHighFidelity = anchorTimestampPrecise === null ? highFidelity : false;
+
+  // While seeking we query with high accuracy so the specific target row is returned
+  // rather than sampled out — in high-volume views default sampling can drop it, and
+  // the empty-result retry below never fires because neighbor rows still come back.
   const {infiniteApiOptions, other} = useLogsApiOptionsWithInfinite({
     referrer: _referrer,
     autoRefresh,
-    highFidelity,
+    highFidelity: effectiveHighFidelity,
+    highAccuracy: anchorTimestampPrecise !== null,
   });
   const queryKeyWithInfinite = infiniteApiOptions.queryKey;
   const queryClient = useQueryClient();
 
   const sortBys = useQueryParamsSortBys();
+
+  // Identity of the underlying query independent of the seek anchor. The anchor
+  // only changes `sampling` (via high fidelity) within the query params, so
+  // omitting it keeps this stable across seek toggles. We use it to drop a
+  // now-stale anchor once the user changes search/sort/time.
+  const baseQuerySignature = useMemo(() => {
+    const {url, options} = parseQueryKey(queryKeyWithInfinite);
+    const {sampling: _sampling, ...restQuery} = options?.query ?? {};
+    return JSON.stringify([url, restQuery]);
+  }, [queryKeyWithInfinite]);
+
+  // The user changed search/sort/time, so a previously set anchor no longer
+  // applies; drop it and return the table to its normal (live) window.
+  useEffect(() => {
+    if (seekAnchor && seekAnchor.baseQuerySignature !== baseQuerySignature) {
+      setSeekAnchor(null);
+    }
+  }, [seekAnchor, baseQuerySignature]);
+
+  useRefetchQueryOnAnchorChange({
+    anchorTimestampPrecise,
+    queryClient,
+    queryKey: queryKeyWithInfinite,
+  });
+
+  const seekToTimestamp = useCallback(
+    (timestampPrecise: string | number, fallbackTimestamp?: string | number) => {
+      // Anchoring only works when sorting by timestamp — otherwise the anchored page
+      // param is dropped and the seek would silently no-op. Bail so the caller doesn't
+      // show a loading state for a seek that can never resolve.
+      if (!getTimeBasedSortBy(sortBys)) {
+        return false;
+      }
+      const value = logTimestampPreciseToBigInt(timestampPrecise, fallbackTimestamp);
+      if (value === null) {
+        return false;
+      }
+      setSeekAnchor({baseQuerySignature, timestampPrecise: value});
+      return true;
+    },
+    [baseQuerySignature, sortBys]
+  );
 
   const getPreviousPageParam = useCallback(
     (data: ApiResponse<EventsLogsResult>, _: unknown, pageParam: LogPageParam) =>
@@ -456,9 +564,9 @@ export function useInfiniteLogsQuery({
         'previous',
         sortBys.slice(),
         autoRefresh,
-        highFidelity
+        effectiveHighFidelity
       )(data, _, pageParam),
-    [sortBys, autoRefresh, highFidelity]
+    [sortBys, autoRefresh, effectiveHighFidelity]
   );
   const getNextPageParam = useCallback(
     (data: ApiResponse<EventsLogsResult>, _: unknown, pageParam: LogPageParam) =>
@@ -466,14 +574,14 @@ export function useInfiniteLogsQuery({
         'next',
         sortBys.slice(),
         autoRefresh,
-        highFidelity
+        effectiveHighFidelity
       )(data, _, pageParam),
-    [sortBys, autoRefresh, highFidelity]
+    [sortBys, autoRefresh, effectiveHighFidelity]
   );
 
   const initialPageParam = useMemo(
-    () => getInitialPageParam(autoRefresh, sortBys),
-    [autoRefresh, sortBys]
+    () => getInitialPageParam(autoRefresh, sortBys, anchorTimestampPrecise),
+    [autoRefresh, sortBys, anchorTimestampPrecise]
   );
 
   const queryResult = useInfiniteQuery({
@@ -564,7 +672,7 @@ export function useInfiniteLogsQuery({
         return oldData;
       }
 
-      if (highFidelity) {
+      if (effectiveHighFidelity) {
         // When high fidelity is enabled, the strategy for cleaning out the cached data is a little different.
         // Each page contains the cursor to the next page so we can't just remove empty pages. Instead, we
         // remove all empty pages excluding the first and last page. Those are always kept around.
@@ -605,9 +713,12 @@ export function useInfiniteLogsQuery({
         ),
       };
     });
-  }, [highFidelity, queryClient, queryKeyWithInfinite, sortBys]);
+  }, [effectiveHighFidelity, queryClient, queryKeyWithInfinite, sortBys]);
 
-  const {virtualStreamedTimestamp} = useVirtualStreaming({data, highFidelity});
+  const {virtualStreamedTimestamp} = useVirtualStreaming({
+    data,
+    highFidelity: effectiveHighFidelity,
+  });
 
   // Due to the way we prune empty pages, we cannot simply compute the sum of bytes scanned
   // for all pages as most empty pages would have been evicted already.
@@ -674,6 +785,17 @@ export function useInfiniteLogsQuery({
     return Promise.resolve();
   }, [hasPreviousPage, fetchPreviousPage, isFetchingPreviousPage, isError, autoRefresh]);
 
+  // Settled whether or not the anchored page found anything, so an empty result can
+  // still release the seek.
+  const isAnchoredPageSettled = !queryResult.isPending && !isFetching;
+  const isSeekSettled = useCenteredSeekWindow({
+    anchorTimestampPrecise,
+    isAnchoredPageSettled,
+    hasAnchoredRows: _data.length > 0,
+    hasPreviousPage,
+    fetchPreviousPage: _fetchPreviousPage,
+  });
+
   const nextPageLink = parseLinkHeader(
     data?.pages?.[data.pages.length - 1]?.headers.Link ?? null
   )?.next;
@@ -698,7 +820,7 @@ export function useInfiniteLogsQuery({
   const limit = autoRefresh ? QUERY_PAGE_LIMIT_WITH_AUTO_REFRESH : QUERY_PAGE_LIMIT;
 
   const canAutoFetchNextPage =
-    !!highFidelity &&
+    !!effectiveHighFidelity &&
     hasNextPage &&
     nextPageHasData &&
     (lastPageLength === 0 || _data.length < limit);
@@ -732,6 +854,9 @@ export function useInfiniteLogsQuery({
       !shouldAutoFetchNextPage,
     fetchNextPage: _fetchNextPage,
     fetchPreviousPage: _fetchPreviousPage,
+    seekToTimestamp,
+    isSeekSettled,
+    isSeeking: anchorTimestampPrecise !== null,
     refetch,
     hasNextPage,
     queryKey: queryKeyWithInfinite,
@@ -747,6 +872,133 @@ export function useInfiniteLogsQuery({
 }
 
 export type UseInfiniteLogsQueryResult = ReturnType<typeof useInfiniteLogsQuery>;
+
+/**
+ * `initialPageParam` is not part of the query key, so setting a seek anchor alone
+ * won't refetch when the key is otherwise unchanged (e.g. high fidelity was already
+ * off). Drop the cached query once per anchor so the observer re-creates it and reads
+ * the now-anchored `initialPageParam`. No-op when there's nothing cached to replace —
+ * a key change from the high-fidelity toggle already fetches fresh.
+ */
+function useRefetchQueryOnAnchorChange({
+  anchorTimestampPrecise,
+  queryClient,
+  queryKey,
+}: {
+  anchorTimestampPrecise: bigint | null;
+  queryClient: QueryClient;
+  queryKey: QueryKey;
+}) {
+  const lastResetAnchorRef = useRef<bigint | null>(null);
+  useEffect(() => {
+    if (anchorTimestampPrecise === null) {
+      lastResetAnchorRef.current = null;
+      return;
+    }
+    if (lastResetAnchorRef.current === anchorTimestampPrecise) {
+      return;
+    }
+    lastResetAnchorRef.current = anchorTimestampPrecise;
+    if (queryClient.getQueryData(queryKey)) {
+      queryClient.removeQueries({queryKey});
+    }
+  }, [anchorTimestampPrecise, queryClient, queryKey]);
+}
+
+// Safety net for a newer-page request that never resolves: rather than pin the table
+// on the seek loader indefinitely (the only other escape is changing filters), release
+// the window after this long so it reveals whatever did load.
+const SEEK_WINDOW_MAX_WAIT_MS = 10_000;
+
+/**
+ * Loads the page of newer rows above a "View in table" seek target so the anchored
+ * window has context on both sides (the anchored initial page is `timestamp_precise:<=T`,
+ * the target plus older rows). Runs once per anchor. Returns whether the window is
+ * settled — true once the newer page resolves, or immediately when there are none. The
+ * table waits on this before centering so it doesn't settle on a half-loaded window,
+ * and the loaded newer rows are what scroll-up then pages from.
+ *
+ * When the anchored page comes back empty (the target was a needle in a haystack the
+ * query couldn't surface) or errors, it settles immediately so the table falls through
+ * to its normal empty/error state instead of holding the seek loader forever.
+ */
+function useCenteredSeekWindow({
+  anchorTimestampPrecise,
+  isAnchoredPageSettled,
+  hasAnchoredRows,
+  hasPreviousPage,
+  fetchPreviousPage,
+}: {
+  anchorTimestampPrecise: bigint | null;
+  fetchPreviousPage: () => void | Promise<unknown> | false;
+  hasAnchoredRows: boolean;
+  hasPreviousPage: boolean;
+  isAnchoredPageSettled: boolean;
+}) {
+  const [isSeekSettled, setIsSeekSettled] = useState(false);
+  const balancedAnchorRef = useRef<bigint | null>(null);
+  const settleTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  // Tracks the live anchor so a slow fetchPreviousPage from a superseded seek can tell
+  // it's stale and skip settling the window that's since moved on to a newer anchor.
+  // This guard is why a rapid second "View in table" is safe — keep it.
+  const latestAnchorRef = useRef<bigint | null>(null);
+  latestAnchorRef.current = anchorTimestampPrecise;
+
+  // A new anchor (or a cleared one) starts a fresh, not-yet-settled window. Clearing the
+  // pending timeout here also covers unmount and a superseding seek.
+  useEffect(() => {
+    balancedAnchorRef.current = null;
+    setIsSeekSettled(false);
+    return () => clearTimeout(settleTimeoutRef.current);
+  }, [anchorTimestampPrecise]);
+
+  useEffect(() => {
+    if (
+      anchorTimestampPrecise === null ||
+      !isAnchoredPageSettled ||
+      balancedAnchorRef.current === anchorTimestampPrecise
+    ) {
+      return;
+    }
+
+    balancedAnchorRef.current = anchorTimestampPrecise;
+
+    const settleIfCurrent = () => {
+      if (latestAnchorRef.current === anchorTimestampPrecise) {
+        setIsSeekSettled(true);
+      }
+    };
+
+    if (!hasAnchoredRows || !hasPreviousPage) {
+      settleIfCurrent();
+      return;
+    }
+
+    const previousPage = fetchPreviousPage();
+    if (!(previousPage instanceof Promise)) {
+      // No newer-page request actually started (e.g. the query is erroring), so there's
+      // nothing to await — settle now instead of hanging on an already-resolved value.
+      settleIfCurrent();
+      return;
+    }
+
+    clearTimeout(settleTimeoutRef.current);
+    settleTimeoutRef.current = setTimeout(settleIfCurrent, SEEK_WINDOW_MAX_WAIT_MS);
+    previousPage.finally(() => {
+      clearTimeout(settleTimeoutRef.current);
+      settleIfCurrent();
+    });
+  }, [
+    anchorTimestampPrecise,
+    isAnchoredPageSettled,
+    hasAnchoredRows,
+    hasPreviousPage,
+    fetchPreviousPage,
+  ]);
+
+  return isSeekSettled;
+}
 
 interface AutoFetchWindowOptions {
   canAutoFetchNextPage: boolean;

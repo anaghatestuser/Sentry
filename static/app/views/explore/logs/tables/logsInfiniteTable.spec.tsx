@@ -28,6 +28,8 @@ import {LogsQueryParamsProvider} from 'sentry/views/explore/logs/logsQueryParams
 import {LogsInfiniteTable} from 'sentry/views/explore/logs/tables/logsInfiniteTable';
 import {OurLogKnownFieldKey} from 'sentry/views/explore/logs/types';
 
+const mockScrollToIndex = jest.fn();
+
 jest.mock('@tanstack/react-virtual', () => {
   return {
     useWindowVirtualizer: jest.fn().mockReturnValue({
@@ -53,6 +55,7 @@ jest.mock('@tanstack/react-virtual', () => {
       ]),
       getTotalSize: jest.fn().mockReturnValue(150),
       measure: jest.fn(),
+      scrollToIndex: (...args: unknown[]) => mockScrollToIndex(...args),
       options: {
         scrollMargin: 0,
       },
@@ -554,6 +557,376 @@ describe('LogsInfiniteTable', () => {
     expect(screen.getByTestId('pinned-logs-table-body').contains(firstRow ?? null)).toBe(
       true
     );
+  });
+
+  it('scrolls the table to a pinned row when "View in table" is selected', async () => {
+    mockScrollToIndex.mockClear();
+
+    renderWithProviders(
+      <LogsInfiniteTable analyticsPageSource={LogsAnalyticsPageSource.EXPLORE_LOGS} />,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: `/organizations/${organization.slug}/explore/logs/`,
+            query: {
+              [LOGS_FIELDS_KEY]: visibleColumnFields,
+              [LOGS_SORT_BYS_KEY]: '-timestamp',
+              [LOGS_QUERY_KEY]: 'severity:error',
+              logsPinning: 'true',
+              logsPinned: '1',
+            },
+          },
+        },
+      }
+    );
+
+    const pinnedTableBody = await screen.findByTestId('pinned-logs-table-body');
+    const rows = await screen.findAllByTestId('log-table-row');
+    const pinnedRow = rows.find(row => pinnedTableBody.contains(row))!;
+
+    const [actionsButton] = within(pinnedRow).getAllByRole('button', {name: 'Actions'});
+    await userEvent.click(actionsButton!);
+
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'View in table'}));
+
+    expect(mockScrollToIndex).toHaveBeenCalledWith(0, expect.anything());
+  });
+
+  it('seeks to and centers a pinned row that is outside the loaded window when "View in table" is selected', async () => {
+    mockScrollToIndex.mockClear();
+
+    const eventsEndpoint = `/organizations/${organization.slug}/events/`;
+    const meta = {
+      fields: {
+        [OurLogKnownFieldKey.ID]: 'string',
+        [OurLogKnownFieldKey.PROJECT_ID]: 'string',
+        [OurLogKnownFieldKey.ORGANIZATION_ID]: 'integer',
+        [OurLogKnownFieldKey.MESSAGE]: 'string',
+        [OurLogKnownFieldKey.SEVERITY_NUMBER]: 'integer',
+        [OurLogKnownFieldKey.SEVERITY]: 'string',
+        [OurLogKnownFieldKey.TIMESTAMP]: 'string',
+        [OurLogKnownFieldKey.TRACE_ID]: 'string',
+        [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: 'number',
+      },
+      units: {},
+    };
+    const makeLog = (id: string, timestampPrecise: number) =>
+      LogFixture({
+        [OurLogKnownFieldKey.ORGANIZATION_ID]: Number(organization.id),
+        [OurLogKnownFieldKey.PROJECT_ID]: String(project.id),
+        [OurLogKnownFieldKey.ID]: id,
+        [OurLogKnownFieldKey.MESSAGE]: `test log body ${id}`,
+        [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: timestampPrecise,
+      });
+
+    // The pinned row (999) is not in the main loaded window; the pinned section
+    // fetches it by id so it can still render.
+    MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      match: [(_, options) => (options?.query?.query ?? '').includes('id:[999]')],
+      body: {data: [makeLog('999', 500)], meta},
+    });
+
+    // Re-anchored page: the target plus an older row below it. The boundary is padded
+    // outward (anchor 500 + 1000ns tolerance) so timestamp precision loss can't
+    // exclude the target.
+    const anchoredMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:<=1500`
+          ),
+      ],
+      body: {data: [makeLog('999', 500), makeLog('998', 400)], meta},
+    });
+
+    // Newer page (`>=500`): a row above the target, so the window centers on 999 and
+    // scroll-up has rows to page from.
+    MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:>=500`
+          ),
+      ],
+      body: {data: [makeLog('1000', 600)], meta},
+    });
+
+    for (const id of ['998', '999', '1000']) {
+      MockApiClient.addMockResponse({
+        url: `/projects/${organization.slug}/${project.slug}/trace-items/${id}/`,
+        method: 'GET',
+        body: {
+          itemId: id,
+          links: null,
+          meta: {},
+          timestamp: '2025-04-03T15:50:10+00:00',
+          attributes: [],
+        },
+      });
+    }
+
+    renderWithProviders(
+      <LogsInfiniteTable analyticsPageSource={LogsAnalyticsPageSource.EXPLORE_LOGS} />,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: `/organizations/${organization.slug}/explore/logs/`,
+            query: {
+              [LOGS_FIELDS_KEY]: visibleColumnFields,
+              [LOGS_SORT_BYS_KEY]: '-timestamp',
+              [LOGS_QUERY_KEY]: 'severity:error',
+              logsPinning: 'true',
+              logsPinned: '999',
+            },
+          },
+        },
+      }
+    );
+
+    const pinnedTableBody = await screen.findByTestId('pinned-logs-table-body');
+    const rows = await screen.findAllByTestId('log-table-row');
+    const pinnedRow = rows.find(row => pinnedTableBody.contains(row))!;
+
+    const [actionsButton] = within(pinnedRow).getAllByRole('button', {name: 'Actions'});
+    await userEvent.click(actionsButton!);
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'View in table'}));
+
+    // The seek re-anchored the main query at the target's timestamp...
+    await waitFor(() => expect(anchoredMock).toHaveBeenCalled());
+
+    // ...and once the window settled (newer row above the target) it centered the
+    // target — now at index 1, below the newer row.
+    await waitFor(() =>
+      expect(mockScrollToIndex).toHaveBeenCalledWith(1, {align: 'center'})
+    );
+  });
+
+  it('shows the normal empty state when a "View in table" seek target cannot be found', async () => {
+    const eventsEndpoint = `/organizations/${organization.slug}/events/`;
+    const meta = {
+      fields: {
+        [OurLogKnownFieldKey.ID]: 'string',
+        [OurLogKnownFieldKey.PROJECT_ID]: 'string',
+        [OurLogKnownFieldKey.ORGANIZATION_ID]: 'integer',
+        [OurLogKnownFieldKey.MESSAGE]: 'string',
+        [OurLogKnownFieldKey.SEVERITY_NUMBER]: 'integer',
+        [OurLogKnownFieldKey.SEVERITY]: 'string',
+        [OurLogKnownFieldKey.TIMESTAMP]: 'string',
+        [OurLogKnownFieldKey.TRACE_ID]: 'string',
+        [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: 'number',
+      },
+      units: {},
+    };
+    const makeLog = (id: string, timestampPrecise: number) =>
+      LogFixture({
+        [OurLogKnownFieldKey.ORGANIZATION_ID]: Number(organization.id),
+        [OurLogKnownFieldKey.PROJECT_ID]: String(project.id),
+        [OurLogKnownFieldKey.ID]: id,
+        [OurLogKnownFieldKey.MESSAGE]: `test log body ${id}`,
+        [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: timestampPrecise,
+      });
+
+    // The pinned row (999) is fetched by id so the pinned section still renders.
+    MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      match: [(_, options) => (options?.query?.query ?? '').includes('id:[999]')],
+      body: {data: [makeLog('999', 500)], meta},
+    });
+
+    // The re-anchored page comes back empty — the target was a needle in a haystack
+    // the query couldn't surface.
+    const anchoredMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:<=1500`
+          ),
+      ],
+      body: {data: [], meta},
+    });
+
+    MockApiClient.addMockResponse({
+      url: `/projects/${organization.slug}/${project.slug}/trace-items/999/`,
+      method: 'GET',
+      body: {
+        itemId: '999',
+        links: null,
+        meta: {},
+        timestamp: '2025-04-03T15:50:10+00:00',
+        attributes: [],
+      },
+    });
+
+    renderWithProviders(
+      <LogsInfiniteTable analyticsPageSource={LogsAnalyticsPageSource.EXPLORE_LOGS} />,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: `/organizations/${organization.slug}/explore/logs/`,
+            query: {
+              [LOGS_FIELDS_KEY]: visibleColumnFields,
+              [LOGS_SORT_BYS_KEY]: '-timestamp',
+              [LOGS_QUERY_KEY]: 'severity:error',
+              logsPinning: 'true',
+              logsPinned: '999',
+            },
+          },
+        },
+      }
+    );
+
+    const pinnedTableBody = await screen.findByTestId('pinned-logs-table-body');
+    const rows = await screen.findAllByTestId('log-table-row');
+    const pinnedRow = rows.find(row => pinnedTableBody.contains(row))!;
+
+    const [actionsButton] = within(pinnedRow).getAllByRole('button', {name: 'Actions'});
+    await userEvent.click(actionsButton!);
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'View in table'}));
+
+    await waitFor(() => expect(anchoredMock).toHaveBeenCalled());
+
+    // The seek settles instead of holding the loader, so the table falls through to
+    // its normal empty state.
+    expect(await screen.findByText(/No logs found/)).toBeInTheDocument();
+  });
+
+  it('recovers the table when filters change before a "View in table" seek settles', async () => {
+    const eventsEndpoint = `/organizations/${organization.slug}/events/`;
+    const meta = {
+      fields: {
+        [OurLogKnownFieldKey.ID]: 'string',
+        [OurLogKnownFieldKey.PROJECT_ID]: 'string',
+        [OurLogKnownFieldKey.ORGANIZATION_ID]: 'integer',
+        [OurLogKnownFieldKey.MESSAGE]: 'string',
+        [OurLogKnownFieldKey.TIMESTAMP]: 'string',
+        [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: 'number',
+      },
+      units: {},
+    };
+    const makeLog = (id: string, timestampPrecise: number) =>
+      LogFixture({
+        [OurLogKnownFieldKey.ORGANIZATION_ID]: Number(organization.id),
+        [OurLogKnownFieldKey.PROJECT_ID]: String(project.id),
+        [OurLogKnownFieldKey.ID]: id,
+        [OurLogKnownFieldKey.MESSAGE]: `test log body ${id}`,
+        [OurLogKnownFieldKey.TIMESTAMP_PRECISE]: timestampPrecise,
+      });
+
+    // The pinned row (999) is fetched by id so the pinned section still renders.
+    MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      match: [(_, options) => (options?.query?.query ?? '').includes('id:[999]')],
+      body: {data: [makeLog('999', 500)], meta},
+    });
+
+    // The re-anchored page never resolves, so the seek stays unsettled and the table
+    // sits in its awaiting-seek loading state.
+    MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      asyncDelay: Infinity,
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:<=1500`
+          ),
+      ],
+      body: {data: [], meta},
+    });
+
+    MockApiClient.addMockResponse({
+      url: `/projects/${organization.slug}/${project.slug}/trace-items/999/`,
+      method: 'GET',
+      body: {
+        itemId: '999',
+        links: null,
+        meta: {},
+        timestamp: '2025-04-03T15:50:10+00:00',
+        attributes: [],
+      },
+    });
+
+    const {router} = renderWithProviders(
+      <LogsInfiniteTable analyticsPageSource={LogsAnalyticsPageSource.EXPLORE_LOGS} />,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: `/organizations/${organization.slug}/explore/logs/`,
+            query: {
+              [LOGS_FIELDS_KEY]: visibleColumnFields,
+              [LOGS_SORT_BYS_KEY]: '-timestamp',
+              [LOGS_QUERY_KEY]: 'severity:error',
+              logsPinning: 'true',
+              logsPinned: '999',
+            },
+          },
+        },
+      }
+    );
+
+    expect(await screen.findByText('test log body 1')).toBeInTheDocument();
+
+    const pinnedTableBody = await screen.findByTestId('pinned-logs-table-body');
+    const rows = await screen.findAllByTestId('log-table-row');
+    const pinnedRow = rows.find(row => pinnedTableBody.contains(row))!;
+
+    const [actionsButton] = within(pinnedRow).getAllByRole('button', {name: 'Actions'});
+    await userEvent.click(actionsButton!);
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'View in table'}));
+
+    // The seek is pending, so the main table hides its rows behind the seek loader.
+    await waitFor(() =>
+      expect(screen.queryByText('test log body 1')).not.toBeInTheDocument()
+    );
+
+    // The user changes filters before the seek resolves, dropping the seek anchor.
+    const search = new URLSearchParams();
+    for (const field of visibleColumnFields) {
+      search.append(LOGS_FIELDS_KEY, field);
+    }
+    search.set(LOGS_SORT_BYS_KEY, '-timestamp');
+    search.set(LOGS_QUERY_KEY, 'severity:warning');
+    search.set('logsPinning', 'true');
+    search.set('logsPinned', '999');
+    router.navigate({
+      pathname: `/organizations/${organization.slug}/explore/logs/`,
+      search: `?${search.toString()}`,
+    });
+
+    // The table falls back to its normal window instead of freezing on the loader.
+    expect(await screen.findByText('test log body 1')).toBeInTheDocument();
+  });
+
+  it('does not show "View in table" on a non-pinned row', async () => {
+    renderWithProviders(
+      <LogsInfiniteTable analyticsPageSource={LogsAnalyticsPageSource.EXPLORE_LOGS} />,
+      {
+        initialRouterConfig: {
+          location: {
+            pathname: `/organizations/${organization.slug}/explore/logs/`,
+            query: {
+              [LOGS_FIELDS_KEY]: visibleColumnFields,
+              [LOGS_SORT_BYS_KEY]: '-timestamp',
+              [LOGS_QUERY_KEY]: 'severity:error',
+              logsPinning: 'true',
+            },
+          },
+        },
+      }
+    );
+
+    const [firstRow] = await screen.findAllByTestId('log-table-row');
+    await userEvent.hover(firstRow!);
+
+    const [actionsButton] = within(firstRow!).getAllByRole('button', {name: 'Actions'});
+    await userEvent.click(actionsButton!);
+
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'View in table'})
+    ).not.toBeInTheDocument();
   });
 
   it('links the body instance hover state when the pinned instance is hovered', async () => {

@@ -18,6 +18,7 @@ import {
   LOGS_REFRESH_INTERVAL_KEY,
   type AutoRefreshState,
 } from 'sentry/views/explore/contexts/logs/logsAutoRefreshContext';
+import {LOGS_FIELDS_KEY} from 'sentry/views/explore/contexts/logs/logsPageParams';
 import {LOGS_SORT_BYS_KEY} from 'sentry/views/explore/contexts/logs/sortBys';
 import {SAMPLING_MODE} from 'sentry/views/explore/hooks/useProgressiveQuery';
 import {LogsQueryParamsProvider} from 'sentry/views/explore/logs/logsQueryParamsProvider';
@@ -169,6 +170,276 @@ describe('useInfiniteLogsQuery', () => {
     expect(result.current.data).toHaveLength(9);
     expect(result.current.data.map(datum => datum[OurLogKnownFieldKey.ID])).toEqual(
       expectedData
+    );
+  });
+
+  it('re-anchors the query at a precise timestamp when seekToTimestamp is called', async () => {
+    const eventsEndpoint = `/organizations/${organization.slug}/events/`;
+
+    const initialMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([
+        {id: '6', timestamp_precise: '600', timestamp: '600'},
+        {id: '5', timestamp_precise: '500', timestamp: '500'},
+      ]),
+      match: [(_, options) => (options?.query?.query ?? '').length === 0],
+      headers: linkHeaders,
+    });
+
+    // Descending: the boundary is padded outward (anchor 100 + 1000ns tolerance) so
+    // float precision loss in `timestamp_precise` can't exclude the target.
+    const anchoredMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([
+        {id: '99', timestamp_precise: '100', timestamp: '100'},
+        {id: '98', timestamp_precise: '90', timestamp: '90'},
+      ]),
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:<=1100`
+          ),
+      ],
+      headers: linkHeaders,
+    });
+
+    // Paging "previous" (toward newer rows) from the anchor must issue a fresh
+    // >=T window query, which is only possible in timestamp-window mode. If the
+    // anchor left the query in high-fidelity cursor mode this would never fire.
+    const newerMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([
+        {id: '100', timestamp_precise: '110', timestamp: '110'},
+        {id: '101', timestamp_precise: '120', timestamp: '120'},
+      ]),
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:>=100`
+          ),
+      ],
+      headers: linkHeaders,
+    });
+
+    const {result} = renderHookWithProviders(() => useInfiniteLogsQuery(), {
+      additionalWrapper: createWrapper(),
+      organization,
+    });
+
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    expect(initialMock).toHaveBeenCalled();
+    expect(result.current.data.map(r => r[OurLogKnownFieldKey.ID])).toEqual(['6', '5']);
+
+    act(() => result.current.seekToTimestamp('100'));
+
+    // The anchored page (`<=1100`) loads the target plus older rows below it, then the
+    // page of newer rows (`>=100`) is pulled in automatically so the window has context
+    // on both sides (and scroll-up has rows to page from). Paging toward newer rows
+    // only succeeds in timestamp-window mode (high fidelity forced off).
+    await waitFor(() => expect(anchoredMock).toHaveBeenCalled());
+    await waitFor(() => expect(newerMock).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(result.current.data.map(r => r[OurLogKnownFieldKey.ID])).toEqual([
+        '101',
+        '100',
+        '99',
+        '98',
+      ])
+    );
+
+    // The window is loaded once per anchor and reported ready for centering.
+    expect(newerMock).toHaveBeenCalledTimes(1);
+    expect(result.current.isSeekSettled).toBe(true);
+
+    // The anchored query runs with high accuracy so the specific target row isn't
+    // sampled out in high-volume views.
+    expect(anchoredMock).toHaveBeenCalledWith(
+      eventsEndpoint,
+      expect.objectContaining({
+        query: expect.objectContaining({sampling: SAMPLING_MODE.HIGH_ACCURACY}),
+      })
+    );
+  });
+
+  it('refuses to seek when the table is not sorted by timestamp', async () => {
+    mockLocation.mockReturnValue(
+      LocationFixture({
+        query: {
+          [LOGS_FIELDS_KEY]: [OurLogKnownFieldKey.MESSAGE, OurLogKnownFieldKey.SEVERITY],
+          [LOGS_SORT_BYS_KEY]: OurLogKnownFieldKey.SEVERITY,
+        },
+      })
+    );
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/events/`,
+      body: createMockLogsData([{id: '1', timestamp_precise: '100', timestamp: '100'}]),
+      headers: linkHeaders,
+    });
+
+    const {result} = renderHookWithProviders(() => useInfiniteLogsQuery(), {
+      additionalWrapper: createWrapper(),
+      organization,
+    });
+
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+
+    let didSeek = true;
+    act(() => {
+      didSeek = result.current.seekToTimestamp('100');
+    });
+
+    expect(didSeek).toBe(false);
+    expect(result.current.isSeeking).toBe(false);
+  });
+
+  it('seeks using the millisecond timestamp when timestamp_precise is not an integer', async () => {
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/events/`,
+      body: createMockLogsData([{id: '1', timestamp_precise: '100', timestamp: '100'}]),
+      headers: linkHeaders,
+    });
+
+    const {result} = renderHookWithProviders(() => useInfiniteLogsQuery(), {
+      additionalWrapper: createWrapper(),
+      organization,
+    });
+
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+
+    // A fractional `timestamp_precise` would make a bare `BigInt()` throw; the seek
+    // should still succeed by falling back to the millisecond timestamp.
+    let didSeek = false;
+    act(() => {
+      didSeek = result.current.seekToTimestamp(1.5, '2025-04-03T15:50:10+00:00');
+    });
+
+    expect(didSeek).toBe(true);
+    expect(result.current.isSeeking).toBe(true);
+  });
+
+  it('seeks using the millisecond timestamp when timestamp_precise is missing', async () => {
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/events/`,
+      body: createMockLogsData([{id: '1', timestamp_precise: '100', timestamp: '100'}]),
+      headers: linkHeaders,
+    });
+
+    const {result} = renderHookWithProviders(() => useInfiniteLogsQuery(), {
+      additionalWrapper: createWrapper(),
+      organization,
+    });
+
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+
+    // A falsy `timestamp_precise` should not block the seek — it falls back to the
+    // millisecond timestamp rather than being skipped.
+    let didSeek = false;
+    act(() => {
+      didSeek = result.current.seekToTimestamp('', '2025-04-03T15:50:10+00:00');
+    });
+
+    expect(didSeek).toBe(true);
+    expect(result.current.isSeeking).toBe(true);
+  });
+
+  it('settles the seek when the anchored page is empty so the table can show its empty state', async () => {
+    const eventsEndpoint = `/organizations/${organization.slug}/events/`;
+
+    const initialMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([
+        {id: '6', timestamp_precise: '600', timestamp: '600'},
+        {id: '5', timestamp_precise: '500', timestamp: '500'},
+      ]),
+      match: [(_, options) => (options?.query?.query ?? '').length === 0],
+      headers: linkHeaders,
+    });
+
+    // The re-anchored page comes back empty — the target couldn't be surfaced.
+    const anchoredMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([]),
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:<=1100`
+          ),
+      ],
+    });
+
+    const {result} = renderHookWithProviders(() => useInfiniteLogsQuery(), {
+      additionalWrapper: createWrapper(),
+      organization,
+    });
+
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    expect(initialMock).toHaveBeenCalled();
+
+    act(() => result.current.seekToTimestamp('100'));
+
+    await waitFor(() => expect(anchoredMock).toHaveBeenCalled());
+
+    // No window to center, but the seek settles so the table stops awaiting it.
+    await waitFor(() => expect(result.current.isSeekSettled).toBe(true));
+    expect(result.current.isEmpty).toBe(true);
+  });
+
+  it('pads the seek anchor below the target in ascending sort so precision loss cannot exclude it', async () => {
+    mockLocation.mockReturnValue(
+      LocationFixture({query: {[LOGS_SORT_BYS_KEY]: 'timestamp'}})
+    );
+    const eventsEndpoint = `/organizations/${organization.slug}/events/`;
+
+    // Fallback so the balancing newer-page fetch doesn't go unmatched. Added first so
+    // it is checked last (addMockResponse unshifts; findMockResponse takes first).
+    MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([]),
+      headers: linkHeaders,
+    });
+
+    const initialMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([
+        {id: '1', timestamp_precise: '10', timestamp: '10'},
+        {id: '2', timestamp_precise: '20', timestamp: '20'},
+      ]),
+      match: [(_, options) => (options?.query?.query ?? '').length === 0],
+      headers: linkHeaders,
+    });
+
+    // Ascending keeps the `>=` side, so the boundary is padded *down* (anchor 5000 -
+    // 1000ns tolerance) to keep the target inside the window despite precision loss.
+    const anchoredMock = MockApiClient.addMockResponse({
+      url: eventsEndpoint,
+      body: createMockLogsData([
+        {id: '50', timestamp_precise: '5000', timestamp: '5000'},
+        {id: '51', timestamp_precise: '5010', timestamp: '5010'},
+      ]),
+      match: [
+        (_, options) =>
+          (options?.query?.query ?? '').includes(
+            `${OurLogKnownFieldKey.TIMESTAMP_PRECISE}:>=4000`
+          ),
+      ],
+      headers: linkHeaders,
+    });
+
+    const {result} = renderHookWithProviders(() => useInfiniteLogsQuery(), {
+      additionalWrapper: createWrapper(),
+      organization,
+    });
+
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    expect(initialMock).toHaveBeenCalled();
+
+    act(() => result.current.seekToTimestamp('5000'));
+
+    await waitFor(() => expect(anchoredMock).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(result.current.data.map(r => r[OurLogKnownFieldKey.ID])).toEqual(
+        expect.arrayContaining(['50'])
+      )
     );
   });
 
