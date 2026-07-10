@@ -337,7 +337,6 @@ export function GiftRecurringCredits() {
     billingPeriods !== null &&
     billingPeriods >= 1 &&
     billingPeriods <= MAX_BILLING_PERIODS &&
-    ticketUrl.trim().length > 0 &&
     notes.trim().length > 0;
 
   return (
@@ -492,7 +491,7 @@ export function GiftRecurringCredits() {
           {orgs.length} unique target org{orgs.length === 1 ? '' : 's'}
           {orgs.length > MAX_ORGS ? ` — maximum is ${MAX_ORGS}` : ''}
         </OrgCount>
-        <label htmlFor="ticketUrl">Ticket URL:</label>
+        <label htmlFor="ticketUrl">Ticket URL (optional):</label>
         <Input
           type="url"
           id="ticketUrl"
