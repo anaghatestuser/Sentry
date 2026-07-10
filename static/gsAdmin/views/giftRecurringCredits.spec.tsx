@@ -80,11 +80,8 @@ describe('GiftRecurringCredits', () => {
 
   async function fillRequiredFields() {
     await userEvent.type(screen.getByLabelText(/Amount per billing period/), '5000');
-    await userEvent.type(
-      screen.getByLabelText('Ticket URL:'),
-      'https://sentry.zendesk.com/agent/tickets/1234'
-    );
-    await userEvent.type(screen.getByLabelText('Notes:'), 'Churn experiment wave 1');
+    await userEvent.type(screen.getByLabelText('Ticket URL:'), 'http://t/1');
+    await userEvent.type(screen.getByLabelText('Notes:'), 'note');
   }
 
   it('submits a dry run from textarea tokens, treating numeric tokens as org ids', async () => {
@@ -228,11 +225,8 @@ describe('GiftRecurringCredits', () => {
 
     expect(screen.getByText('Amount per billing period (GB):')).toBeInTheDocument();
     await userEvent.type(screen.getByLabelText(/Amount per billing period/), '5');
-    await userEvent.type(
-      screen.getByLabelText('Ticket URL:'),
-      'https://sentry.zendesk.com/agent/tickets/1234'
-    );
-    await userEvent.type(screen.getByLabelText('Notes:'), 'Log bytes test');
+    await userEvent.type(screen.getByLabelText('Ticket URL:'), 'http://t/1');
+    await userEvent.type(screen.getByLabelText('Notes:'), 'note');
     await userEvent.type(screen.getByLabelText(/Target organizations/), 'acme');
 
     await userEvent.click(screen.getByRole('button', {name: 'Run Dry Run'}));
@@ -274,5 +268,53 @@ describe('GiftRecurringCredits', () => {
 
     expect(screen.getByText('Requires billing admin permissions.')).toBeInTheDocument();
     expect(screen.getByRole('button', {name: 'Run Dry Run'})).toBeDisabled();
+  });
+
+  it('previews the billing period schedule, counting the current period', async () => {
+    render(<GiftRecurringCredits />);
+
+    // Default of 3 periods: the current period plus the next two, then a stop.
+    const preview = await screen.findByTestId('schedule-preview');
+    expect(preview).toHaveTextContent('This billing period');
+    expect(preview).toHaveTextContent('starts now, applied immediately');
+    expect(preview).toHaveTextContent('Next billing period');
+    expect(preview).toHaveTextContent('About 2 months from now');
+    expect(preview).toHaveTextContent('Every billing period after these 3 gets nothing');
+    // The current period is one of the three, not an extra on top.
+    expect(preview).not.toHaveTextContent('About 3 months from now');
+  });
+
+  it('lets the billing period field be cleared without inserting a leading zero', async () => {
+    render(<GiftRecurringCredits />);
+
+    const periodsInput = screen.getByLabelText<HTMLInputElement>(
+      'How many monthly billing periods?'
+    );
+    await userEvent.clear(periodsInput);
+
+    // Empty stays empty (not coerced to 0), and the preview hides until a value.
+    expect(periodsInput).toHaveValue(null);
+    expect(screen.queryByTestId('schedule-preview')).not.toBeInTheDocument();
+
+    await userEvent.type(periodsInput, '5');
+    expect(periodsInput).toHaveValue(5);
+    expect(screen.getByTestId('schedule-preview')).toHaveTextContent(
+      'for 5 monthly periods.'
+    );
+  });
+
+  it('shows a single-period gift as just the current period', async () => {
+    render(<GiftRecurringCredits />);
+
+    const periodsInput = screen.getByLabelText('How many monthly billing periods?');
+    await userEvent.clear(periodsInput);
+    await userEvent.type(periodsInput, '1');
+
+    const preview = screen.getByTestId('schedule-preview');
+    expect(preview).toHaveTextContent('This billing period');
+    expect(preview).toHaveTextContent('for 1 monthly period.');
+    // No future periods when only the current one is gifted.
+    expect(preview).not.toHaveTextContent('Next billing period');
+    expect(preview).toHaveTextContent('Every billing period after these 1 gets nothing');
   });
 });

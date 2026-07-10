@@ -35,6 +35,7 @@ const GIFTABLE_CATEGORIES = new Set([
 ]);
 
 const MAX_ORGS = 1000;
+const MAX_BILLING_PERIODS = 24;
 
 // Display-unit handling: admins enter GB for byte categories and hours for
 // continuous profiling; the backend takes raw storage units and applies no
@@ -166,7 +167,7 @@ function downloadResultsCsv(results: ResultRow[]) {
 export function GiftRecurringCredits() {
   const [dataCategory, setDataCategory] = useState('replay');
   const [amount, setAmount] = useState<number | null>(null);
-  const [billingPeriods, setBillingPeriods] = useState(3);
+  const [billingPeriods, setBillingPeriods] = useState<number | null>(3);
   const [orgTokens, setOrgTokens] = useState('');
   const [csvOrgs, setCsvOrgs] = useState<TargetOrg[]>([]);
   const [csvFileName, setCsvFileName] = useState<string | null>(null);
@@ -210,6 +211,58 @@ export function GiftRecurringCredits() {
   );
 
   const {multiplier, unitLabel, isCount} = categoryFormatting(dataCategory);
+
+  const selectedCategoryLabel =
+    categoryOptions.find(option => option.value === dataCategory)?.label ?? dataCategory;
+
+  const amountText =
+    amount === null
+      ? 'The gifted amount'
+      : isCount
+        ? `${amount.toLocaleString()} ${selectedCategoryLabel.toLowerCase()}`
+        : `${amount} ${unitLabel}`;
+
+  const schedule = useMemo(() => {
+    if (
+      billingPeriods === null ||
+      !Number.isInteger(billingPeriods) ||
+      billingPeriods < 1 ||
+      billingPeriods > MAX_BILLING_PERIODS
+    ) {
+      return null;
+    }
+    const row = (index: number) => ({
+      key: index,
+      when:
+        index === 0
+          ? 'This billing period'
+          : index === 1
+            ? 'Next billing period'
+            : `About ${index} months from now`,
+      detail:
+        index === 0
+          ? 'starts now, applied immediately'
+          : index === billingPeriods - 1
+            ? 'the last gifted period'
+            : index === 1
+              ? 'about 1 month from now'
+              : '',
+    });
+    // Keep the list short for large gifts: show the first few periods and the
+    // last, with an honest count of what's collapsed in between.
+    if (billingPeriods <= 5) {
+      return {
+        rows: Array.from({length: billingPeriods}, (_, index) => row(index)),
+        hiddenCount: 0,
+        tailRow: null,
+      };
+    }
+    return {
+      rows: [row(0), row(1), row(2)],
+      hiddenCount: billingPeriods - 4,
+      tailRow: row(billingPeriods - 1),
+    };
+  }, [billingPeriods]);
 
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -281,8 +334,9 @@ export function GiftRecurringCredits() {
     orgs.length <= MAX_ORGS &&
     amount !== null &&
     amount > 0 &&
+    billingPeriods !== null &&
     billingPeriods >= 1 &&
-    billingPeriods <= 24 &&
+    billingPeriods <= MAX_BILLING_PERIODS &&
     ticketUrl.trim().length > 0 &&
     notes.trim().length > 0;
 
@@ -292,10 +346,10 @@ export function GiftRecurringCredits() {
       {!hasBillingAdmin && <Warning>Requires billing admin permissions.</Warning>}
       <Column onSubmit={handleSubmit}>
         <p>
-          Gift free volume for a data category to one or more organizations. The gift
-          applies immediately to the current on-demand billing period and is re-granted at
-          the start of each following period for the chosen number of periods. Legacy
-          billing only: organizations on the billing platform are refused.
+          Gift free volume for a data category to one or more organizations. The
+          organization gets the volume right away and again at the start of each billing
+          period, for the number of periods you choose below. Only organizations on legacy
+          billing can be gifted this way.
         </p>
         <CompactSelect
           trigger={triggerProps => (
@@ -332,18 +386,57 @@ export function GiftRecurringCredits() {
           onChange={e => setAmount(e.target.value === '' ? null : Number(e.target.value))}
           placeholder={isCount ? '5000' : '5'}
         />
-        <label htmlFor="billingPeriods">
-          Billing periods (monthly on-demand cycles, counting the current one):
-        </label>
+        <label htmlFor="billingPeriods">How many monthly billing periods?</label>
         <NarrowInput
           type="number"
           id="billingPeriods"
           name="billingPeriods"
           min={1}
-          max={24}
-          value={billingPeriods}
-          onChange={e => setBillingPeriods(Number(e.target.value))}
+          max={MAX_BILLING_PERIODS}
+          value={billingPeriods === null ? '' : billingPeriods}
+          onChange={e =>
+            setBillingPeriods(e.target.value === '' ? null : Number(e.target.value))
+          }
         />
+        {schedule && (
+          <PreviewBox data-test-id="schedule-preview">
+            <PreviewSummary>
+              {amountText} every billing period, for {billingPeriods} monthly period
+              {billingPeriods === 1 ? '' : 's'}.
+            </PreviewSummary>
+            <PreviewNote>
+              The current billing period is already in progress — the organization gets
+              the full amount for it right away, then again when each of the periods below
+              begins.
+            </PreviewNote>
+            <PreviewList>
+              {schedule.rows.map(row => (
+                <li key={row.key}>
+                  <PreviewWhen>{row.when}</PreviewWhen>
+                  {row.detail ? <PreviewDetail> — {row.detail}</PreviewDetail> : null}
+                </li>
+              ))}
+              {schedule.hiddenCount > 0 && (
+                <PreviewEllipsis>
+                  …and {schedule.hiddenCount} more monthly period
+                  {schedule.hiddenCount === 1 ? '' : 's'}
+                </PreviewEllipsis>
+              )}
+              {schedule.tailRow && (
+                <li key={schedule.tailRow.key}>
+                  <PreviewWhen>{schedule.tailRow.when}</PreviewWhen>
+                  {schedule.tailRow.detail ? (
+                    <PreviewDetail> — {schedule.tailRow.detail}</PreviewDetail>
+                  ) : null}
+                </li>
+              )}
+            </PreviewList>
+            <PreviewNote>
+              Every billing period after these {billingPeriods} gets nothing — the gift is
+              not permanent.
+            </PreviewNote>
+          </PreviewBox>
+        )}
         <label htmlFor="orgs">
           Target organizations (ids and/or slugs, separated by commas or newlines —
           numeric tokens are treated as org ids):
@@ -491,6 +584,46 @@ const Warning = styled('p')`
 
 const NarrowInput = styled(Input)`
   width: 200px;
+`;
+
+const PreviewBox = styled('div')`
+  display: flex;
+  flex-direction: column;
+  gap: ${p => p.theme.space.sm};
+  padding: ${p => p.theme.space.lg};
+  border: 1px solid ${p => p.theme.tokens.border.primary};
+  border-radius: ${p => p.theme.radius.md};
+  background: ${p => p.theme.tokens.background.secondary};
+`;
+
+const PreviewSummary = styled('div')`
+  font-weight: bold;
+`;
+
+const PreviewNote = styled('div')`
+  font-size: ${p => p.theme.font.size.sm};
+  color: ${p => p.theme.tokens.content.secondary};
+`;
+
+const PreviewList = styled('ol')`
+  margin: 0;
+  padding-left: ${p => p.theme.space.xl};
+  display: flex;
+  flex-direction: column;
+  gap: ${p => p.theme.space.xs};
+`;
+
+const PreviewWhen = styled('span')`
+  font-weight: bold;
+`;
+
+const PreviewDetail = styled('span')`
+  color: ${p => p.theme.tokens.content.secondary};
+`;
+
+const PreviewEllipsis = styled('li')`
+  list-style: none;
+  color: ${p => p.theme.tokens.content.secondary};
 `;
 
 const OrgTextarea = styled('textarea')`
