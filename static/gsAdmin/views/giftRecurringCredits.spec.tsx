@@ -15,6 +15,10 @@ describe('GiftRecurringCredits', () => {
       'user',
       UserFixture({isSuperuser: true, permissions: new Set(['billing.admin'])})
     );
+    ConfigStore.set('cells', [
+      {name: 'us', locality_url: 'https://us.test/api/0/'},
+      {name: 'eu', locality_url: 'https://eu.test/api/0/'},
+    ]);
     MockApiClient.addMockResponse({
       url: '/billing-config/',
       body: {
@@ -39,6 +43,17 @@ describe('GiftRecurringCredits', () => {
             order: 7,
             product_name: 'Session Replay',
             singular: 'replay',
+            tally_type: 1,
+          },
+          '24': {
+            api_name: 'logBytes',
+            billed_category: 24,
+            display_name: 'Logs',
+            name: 'log_bytes',
+            name_singular: 'log_byte',
+            order: 24,
+            product_name: 'Logs',
+            singular: 'log byte',
             tally_type: 1,
           },
           '13': {
@@ -74,7 +89,7 @@ describe('GiftRecurringCredits', () => {
 
   it('submits a dry run from textarea tokens, treating numeric tokens as org ids', async () => {
     const postMock = MockApiClient.addMockResponse({
-      url: '/_admin/gift-recurring-credits/',
+      url: '/_admin/cells/us/gift-recurring-credits/',
       method: 'POST',
       body: {
         results: [
@@ -111,7 +126,7 @@ describe('GiftRecurringCredits', () => {
 
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     expect(postMock).toHaveBeenCalledWith(
-      '/_admin/gift-recurring-credits/',
+      '/_admin/cells/us/gift-recurring-credits/',
       expect.objectContaining({
         method: 'POST',
         data: expect.objectContaining({
@@ -133,7 +148,7 @@ describe('GiftRecurringCredits', () => {
 
   it('merges CSV rows with id precedence and per-row amount overrides', async () => {
     const postMock = MockApiClient.addMockResponse({
-      url: '/_admin/gift-recurring-credits/',
+      url: '/_admin/cells/us/gift-recurring-credits/',
       method: 'POST',
       body: {results: []},
     });
@@ -155,7 +170,7 @@ describe('GiftRecurringCredits', () => {
 
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     expect(postMock).toHaveBeenCalledWith(
-      '/_admin/gift-recurring-credits/',
+      '/_admin/cells/us/gift-recurring-credits/',
       expect.objectContaining({
         data: expect.objectContaining({
           orgs: [{id: 987, slug: 'acme', amount: 10000}, {slug: 'beta-org'}, {id: 555}],
@@ -166,7 +181,7 @@ describe('GiftRecurringCredits', () => {
 
   it('submits a real gift when dry run is unchecked', async () => {
     const postMock = MockApiClient.addMockResponse({
-      url: '/_admin/gift-recurring-credits/',
+      url: '/_admin/cells/us/gift-recurring-credits/',
       method: 'POST',
       body: {
         results: [
@@ -192,12 +207,46 @@ describe('GiftRecurringCredits', () => {
 
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     expect(postMock).toHaveBeenCalledWith(
-      '/_admin/gift-recurring-credits/',
+      '/_admin/cells/us/gift-recurring-credits/',
       expect.objectContaining({
         data: expect.objectContaining({dryRun: false, orgs: [{slug: 'acme'}]}),
       })
     );
     expect(await screen.findByTestId('results')).toHaveTextContent('created');
+  });
+
+  it('converts byte-category amounts from GB to bytes', async () => {
+    const postMock = MockApiClient.addMockResponse({
+      url: '/_admin/cells/us/gift-recurring-credits/',
+      method: 'POST',
+      body: {results: []},
+    });
+
+    render(<GiftRecurringCredits />);
+    await userEvent.click(screen.getByRole('button', {name: /Data Category/}));
+    await userEvent.click(screen.getByRole('option', {name: 'Logs'}));
+
+    expect(screen.getByText('Amount per billing period (GB):')).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText(/Amount per billing period/), '5');
+    await userEvent.type(
+      screen.getByLabelText('Ticket URL:'),
+      'https://sentry.zendesk.com/agent/tickets/1234'
+    );
+    await userEvent.type(screen.getByLabelText('Notes:'), 'Log bytes test');
+    await userEvent.type(screen.getByLabelText(/Target organizations/), 'acme');
+
+    await userEvent.click(screen.getByRole('button', {name: 'Run Dry Run'}));
+
+    await waitFor(() => expect(postMock).toHaveBeenCalled());
+    expect(postMock).toHaveBeenCalledWith(
+      '/_admin/cells/us/gift-recurring-credits/',
+      expect.objectContaining({
+        data: expect.objectContaining({
+          dataCategory: 'log_byte',
+          amount: 5_000_000_000,
+        }),
+      })
+    );
   });
 
   it('rejects a CSV without identifier columns', async () => {

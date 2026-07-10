@@ -9,8 +9,11 @@ import {Input} from '@sentry/scraps/input';
 import {OverlayTrigger} from '@sentry/scraps/overlayTrigger';
 
 import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
+import {DATA_CATEGORY_INFO} from 'sentry/constants';
 import {ConfigStore} from 'sentry/stores/configStore';
+import type {DataCategoryExact} from 'sentry/types/core';
 import {getApiUrl} from 'sentry/utils/api/getApiUrl';
+import {getCells} from 'sentry/utils/cells';
 import {fetchMutation, useApiQuery} from 'sentry/utils/queryClient';
 
 import {PageHeader} from 'admin/components/pageHeader';
@@ -32,6 +35,21 @@ const GIFTABLE_CATEGORIES = new Set([
 ]);
 
 const MAX_ORGS = 1000;
+
+// Display-unit handling: admins enter GB for byte categories and hours for
+// continuous profiling; the backend takes raw storage units and applies no
+// multiplier of its own, so the conversion happens here, mirroring the
+// server-side gift flow's get_category_value_with_multiplier.
+function categoryFormatting(nameSingular: string) {
+  const info = DATA_CATEGORY_INFO[nameSingular as DataCategoryExact];
+  const unitType = info?.formatting.unitType ?? 'count';
+  return {
+    multiplier: info?.formatting.reservedMultiplier ?? 1,
+    unitLabel:
+      unitType === 'bytes' ? 'GB' : unitType === 'durationHours' ? 'hours' : 'count',
+    isCount: unitType === 'count',
+  };
+}
 
 interface CategoryInfo {
   api_name: string;
@@ -99,7 +117,7 @@ function parseOrgCsv(text: string): {error: string | null; orgs: TargetOrg[]} {
       org.slug = slug;
     }
     if (amount) {
-      if (!/^\d+$/.test(amount)) {
+      if (!/^\d+(\.\d+)?$/.test(amount) || Number(amount) <= 0) {
         return {error: `Invalid amount: ${amount}`, orgs: []};
       }
       org.amount = Number(amount);
@@ -157,6 +175,8 @@ export function GiftRecurringCredits() {
   const [dryRun, setDryRun] = useState(true);
   const [results, setResults] = useState<ResultRow[] | null>(null);
   const inputFileRef = useRef<HTMLInputElement>(null);
+  const cells = getCells();
+  const [cell, setCell] = useState(cells[0] ?? null);
 
   const userPermissions = ConfigStore.get('user')?.permissions;
   const hasBillingAdmin = !!userPermissions?.has?.('billing.admin');
@@ -189,6 +209,8 @@ export function GiftRecurringCredits() {
     [csvOrgs, orgTokens]
   );
 
+  const {multiplier, unitLabel, isCount} = categoryFormatting(dataCategory);
+
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) {
@@ -206,16 +228,23 @@ export function GiftRecurringCredits() {
   const {mutate, isPending} = useMutation({
     mutationFn: () => {
       return fetchMutation<{results: ResultRow[]}>({
-        url: '/_admin/gift-recurring-credits/',
+        url: `/_admin/cells/${cell?.name}/gift-recurring-credits/`,
         method: 'POST',
         data: {
-          orgs,
+          orgs: orgs.map(org =>
+            org.amount === undefined
+              ? org
+              : {...org, amount: Math.round(org.amount * multiplier)}
+          ),
           dataCategory,
-          amount,
+          amount: Math.round((amount ?? 0) * multiplier),
           billingPeriods,
           ticketUrl,
           notes,
           dryRun,
+        },
+        options: {
+          host: cell?.locality_url,
         },
       });
     },
@@ -247,6 +276,7 @@ export function GiftRecurringCredits() {
   const canSubmit =
     hasBillingAdmin &&
     !isPending &&
+    cell !== null &&
     orgs.length > 0 &&
     orgs.length <= MAX_ORGS &&
     amount !== null &&
@@ -269,24 +299,38 @@ export function GiftRecurringCredits() {
         </p>
         <CompactSelect
           trigger={triggerProps => (
+            <OverlayTrigger.Button {...triggerProps} prefix="Region" />
+          )}
+          value={cell ? cell.locality_url : undefined}
+          options={cells.map(c => ({
+            label: c.name,
+            value: c.locality_url,
+          }))}
+          onChange={option => {
+            const cellOption = cells.find(c => c.locality_url === option.value);
+            if (cellOption !== undefined) {
+              setCell(cellOption);
+            }
+          }}
+        />
+        <CompactSelect
+          trigger={triggerProps => (
             <OverlayTrigger.Button {...triggerProps} prefix="Data Category" />
           )}
           value={dataCategory}
           options={categoryOptions}
           onChange={option => setDataCategory(option.value)}
         />
-        <label htmlFor="amount">
-          Amount per billing period (in the category's base unit — events, bytes, or
-          milliseconds):
-        </label>
+        <label htmlFor="amount">Amount per billing period ({unitLabel}):</label>
         <NarrowInput
           type="number"
           id="amount"
           name="amount"
-          min={1}
+          min={isCount ? 1 : 0}
+          step={isCount ? 1 : 'any'}
           value={amount === null ? '' : amount}
           onChange={e => setAmount(e.target.value === '' ? null : Number(e.target.value))}
-          placeholder="5000"
+          placeholder={isCount ? '5000' : '5'}
         />
         <label htmlFor="billingPeriods">
           Billing periods (monthly on-demand cycles, counting the current one):
@@ -346,8 +390,8 @@ export function GiftRecurringCredits() {
           ) : (
             <UploadHint>
               CSV with an <code>org_id</code> and/or <code>org_slug</code> column (org id
-              wins when both are set) and an optional per-org <code>amount</code>{' '}
-              override.
+              wins when both are set) and an optional per-org <code>amount</code> override
+              in the same unit as the amount field ({unitLabel}).
             </UploadHint>
           )}
         </UploadRow>
