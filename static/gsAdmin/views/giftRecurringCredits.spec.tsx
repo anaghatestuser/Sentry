@@ -95,6 +95,7 @@ describe('GiftRecurringCredits', () => {
             slug: 'acme',
             status: 'dry-run-ok',
             code: null,
+            existingGift: true,
             periodStart: '2025-07-01',
             periodEnd: '2025-10-01',
             creditId: null,
@@ -104,6 +105,7 @@ describe('GiftRecurringCredits', () => {
             slug: 'beta-org',
             status: 'error',
             code: 'unknown-org',
+            existingGift: false,
             periodStart: null,
             periodEnd: null,
             creditId: null,
@@ -141,6 +143,12 @@ describe('GiftRecurringCredits', () => {
     expect(results).toHaveTextContent('dry-run-ok');
     expect(results).toHaveTextContent('unknown-org');
     expect(results).toHaveTextContent('beta-org');
+
+    // The org with an existing gift is flagged, and a summary warns that
+    // gifting overwrites rather than stacks.
+    expect(screen.getByTestId('existing-gift-warning')).toHaveTextContent(
+      '1 of 2 orgs already have an active recurring gift'
+    );
   });
 
   it('merges CSV rows with id precedence and per-row amount overrides', async () => {
@@ -187,6 +195,7 @@ describe('GiftRecurringCredits', () => {
             slug: 'acme',
             status: 'created',
             code: null,
+            existingGift: false,
             periodStart: '2025-07-01',
             periodEnd: '2025-10-01',
             creditId: 42,

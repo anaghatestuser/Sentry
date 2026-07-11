@@ -3,6 +3,7 @@ import styled from '@emotion/styled';
 import {useMutation} from '@tanstack/react-query';
 import Papa from 'papaparse';
 
+import {Alert} from '@sentry/scraps/alert';
 import {Button} from '@sentry/scraps/button';
 import {CompactSelect} from '@sentry/scraps/compactSelect';
 import {Input} from '@sentry/scraps/input';
@@ -74,6 +75,7 @@ interface TargetOrg {
 interface ResultRow {
   code: string | null;
   creditId: number | null;
+  existingGift: boolean;
   id: number | null;
   periodEnd: string | null;
   periodStart: string | null;
@@ -150,6 +152,7 @@ function downloadResultsCsv(results: ResultRow[]) {
       org_slug: row.slug ?? '',
       status: row.status,
       code: row.code ?? '',
+      existing_gift: row.existingGift ? 'yes' : 'no',
       period_start: row.periodStart ?? '',
       period_end: row.periodEnd ?? '',
       credit_id: row.creditId ?? '',
@@ -547,6 +550,20 @@ export function GiftRecurringCredits() {
       {results && (
         <ResultsSection data-test-id="results">
           <h4>Results</h4>
+          {results.some(row => row.existingGift) && (
+            <Alert.Container>
+              <Alert
+                variant="warning"
+                showIcon={false}
+                data-test-id="existing-gift-warning"
+              >
+                {results.filter(row => row.existingGift).length} of {results.length}{' '}
+                orgs already have an active recurring gift for this category. Gifting
+                will overwrite the existing gift's amount and schedule rather than add
+                a second one.
+              </Alert>
+            </Alert.Container>
+          )}
           <Button size="xs" onClick={() => downloadResultsCsv(results)}>
             Download results CSV
           </Button>
@@ -557,6 +574,7 @@ export function GiftRecurringCredits() {
                 <th>Org Slug</th>
                 <th>Status</th>
                 <th>Code</th>
+                <th>Existing gift?</th>
                 <th>Period Start</th>
                 <th>Period End</th>
                 <th>Credit ID</th>
@@ -569,6 +587,9 @@ export function GiftRecurringCredits() {
                   <td>{row.slug ?? '—'}</td>
                   <td>{row.status}</td>
                   <td>{row.code ?? '—'}</td>
+                  <td>
+                    {row.status === 'error' ? '—' : row.existingGift ? 'Yes' : 'No'}
+                  </td>
                   <td>{row.periodStart ?? '—'}</td>
                   <td>{row.periodEnd ?? '—'}</td>
                   <td>{row.creditId ?? '—'}</td>
