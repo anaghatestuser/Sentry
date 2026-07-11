@@ -91,15 +91,12 @@ export function ConversationLeftPanel({children}: {children: React.ReactNode}) {
 export function SpanDetailCard({
   children,
   embedded,
-  ref,
 }: {
   children: React.ReactNode;
   embedded?: boolean;
-  ref?: React.Ref<HTMLDivElement>;
 }) {
   return (
     <Stack
-      ref={ref}
       background="primary"
       border={embedded ? undefined : 'primary'}
       radius={embedded ? undefined : 'md'}
@@ -107,9 +104,9 @@ export function SpanDetailCard({
       gap="lg"
       flex="1"
       minWidth="0"
-      minHeight="0"
-      height="100%"
-      overflowY="auto"
+      minHeight={embedded ? '0' : undefined}
+      height={embedded ? '100%' : undefined}
+      overflowY={embedded ? 'auto' : undefined}
       overflowX="hidden"
     >
       {children}
@@ -129,42 +126,44 @@ export function ConversationContentLayout({
   const measureRef = useRef<HTMLDivElement>(null);
   const {width} = useDimensions({elementRef: measureRef});
 
+  // Only split side-by-side when both panes fit their minimums; a vertical
+  // split can't size itself inside the document-scroll flow (no bounded
+  // height), so below that we stack the panes and let the page scroll.
+  const canSplit = width >= CONTENT_MIN_WIDTH + DETAIL_MIN_WIDTH + DIVIDER_WIDTH;
+
+  const content = (
+    <Container
+      flex="1"
+      minWidth="0"
+      padding={leftPadding}
+      background="primary"
+      border="primary"
+      radius="md"
+      overflowX="hidden"
+    >
+      {left}
+    </Container>
+  );
+
   return (
-    <Flex flex="1" minWidth="0" minHeight="0" overflow="hidden">
-      <ConversationLeftPanel>
-        <Container
-          containerType="inline-size"
-          flex="1"
-          minHeight="0"
-          width="100%"
-          background="secondary"
-        >
-          <Flex ref={measureRef} height="100%" width="100%" minHeight="0" minWidth="0">
-            {width > 0 ? (
-              <MeasuredContentSplit
-                width={width}
-                detail={right}
-                content={
-                  <Container
-                    flex="1"
-                    minWidth="0"
-                    minHeight="0"
-                    padding={leftPadding}
-                    background="primary"
-                    border="primary"
-                    radius="md"
-                    overflowX="hidden"
-                    overflowY="auto"
-                  >
-                    {left}
-                  </Container>
-                }
-              />
-            ) : null}
+    <Container
+      ref={measureRef}
+      containerType="inline-size"
+      flex="1"
+      minWidth="0"
+      width="100%"
+      background="secondary"
+    >
+      {width > 0 &&
+        (canSplit && right ? (
+          <MeasuredContentSplit width={width} detail={right} content={content} />
+        ) : (
+          <Flex direction="column" minWidth="0" gap="md">
+            {content}
+            {right}
           </Flex>
-        </Container>
-      </ConversationLeftPanel>
-    </Flex>
+        ))}
+    </Container>
   );
 }
 
@@ -188,34 +187,20 @@ function MeasuredContentSplit({
 
   return (
     <SplitPanel
-      orientation={{xs: 'vertical', md: 'horizontal'}}
+      orientation="horizontal"
       defaultSize={defaultContent}
       initialSize={storedSize}
       minSize={CONTENT_MIN_WIDTH}
       fillMinSize={DETAIL_MIN_WIDTH}
       onResizeEnd={({endSize}) => setStoredSize(endSize)}
       sized={
-        <Flex
-          direction="column"
-          flex="1"
-          minWidth="0"
-          minHeight="0"
-          paddingRight={{xs: '0', md: 'md'}}
-          paddingBottom={{xs: 'md', md: '0'}}
-        >
+        <Flex direction="column" flex="1" minWidth="0" minHeight="0" paddingRight="md">
           {content}
         </Flex>
       }
       fill={
         detail ? (
-          <Flex
-            direction="column"
-            flex="1"
-            minWidth="0"
-            minHeight="0"
-            paddingLeft={{xs: '0', md: 'md'}}
-            paddingTop={{xs: 'md', md: '0'}}
-          >
+          <Flex direction="column" flex="1" minWidth="0" minHeight="0" paddingLeft="md">
             {detail}
           </Flex>
         ) : undefined

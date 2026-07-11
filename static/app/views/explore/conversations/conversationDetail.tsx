@@ -87,15 +87,20 @@ export function ConversationViewContainer({children}: {children: React.ReactNode
   return (
     <Container
       flex={1}
-      minHeight="0"
-      overflow="hidden"
+      minHeight={hasConversationsRedesign ? undefined : '0'}
+      overflow={hasConversationsRedesign ? undefined : 'hidden'}
       border={hasConversationsRedesign ? undefined : 'primary'}
       radius={hasConversationsRedesign ? undefined : 'md'}
       maxWidth={hasConversationsRedesign ? '1340px' : undefined}
       background="primary"
       display="flex"
     >
-      <Flex flex={1} minWidth="0" minHeight="0" height="100%">
+      <Flex
+        flex={1}
+        minWidth="0"
+        minHeight={hasConversationsRedesign ? undefined : '0'}
+        height={hasConversationsRedesign ? undefined : '100%'}
+      >
         {children}
       </Flex>
     </Container>
