@@ -316,7 +316,7 @@ describe('GlobalCommandPaletteActions - search recall', () => {
     });
   });
 
-  function renderPalette() {
+  function renderPalette(org = organization) {
     render(
       <CommandPaletteProvider>
         <GlobalCommandPaletteActions />
@@ -324,9 +324,9 @@ describe('GlobalCommandPaletteActions - search recall', () => {
         <CommandPalette {...makeRenderProps(jest.fn())} />
       </CommandPaletteProvider>,
       {
-        organization,
+        organization: org,
         initialRouterConfig: {
-          location: {pathname: `/organizations/${organization.slug}/issues/`},
+          location: {pathname: `/organizations/${org.slug}/issues/`},
         },
       }
     );
@@ -366,6 +366,29 @@ describe('GlobalCommandPaletteActions - search recall', () => {
         await screen.findByRole('option', {name: expectedOption})
       ).toBeInTheDocument();
     }
+  });
+
+  it('routes "insights" search to Dashboards when prebuilt insights dashboards are enabled', async () => {
+    renderPalette();
+
+    const input = await screen.findByRole('textbox', {name: 'Search commands'});
+    await userEvent.type(input, 'insights');
+
+    expect(
+      (await screen.findAllByRole('option', {name: /Dashboards/})).length
+    ).toBeGreaterThan(0);
+  });
+
+  it('does not route "insights" to Dashboards without prebuilt insights dashboards', async () => {
+    renderPalette(
+      OrganizationFixture({features: ['session-replay-ui', 'performance-view']})
+    );
+
+    const input = await screen.findByRole('textbox', {name: 'Search commands'});
+    await userEvent.type(input, 'insights');
+
+    expect(await screen.findByRole('option', {name: /Insights/})).toBeInTheDocument();
+    expect(screen.queryByRole('option', {name: /Dashboards/})).not.toBeInTheDocument();
   });
 
   it.each([

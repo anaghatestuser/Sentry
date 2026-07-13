@@ -431,7 +431,10 @@ export function GlobalCommandPaletteActions() {
           ))}
         </CMDKAction>
 
-        <CMDKAction display={{label: t('Dashboards'), icon: <IconDashboard />}}>
+        <CMDKAction
+          display={{label: t('Dashboards'), icon: <IconDashboard />}}
+          keywords={hasPrebuiltDashboards ? [t('insights'), t('performance')] : undefined}
+        >
           {hasPrebuiltDashboards && (
             <CMDKAction
               display={{label: t('Dashboards')}}
