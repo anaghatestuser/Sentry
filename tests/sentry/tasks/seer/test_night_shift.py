@@ -4,6 +4,7 @@ from sentry.hybridcloud.models.outbox import CellOutbox
 from sentry.hybridcloud.outbox.category import OutboxCategory
 from sentry.models.group import Group
 from sentry.models.organization import OrganizationStatus
+from sentry.processing_errors.grouptype import LowValueSpanConfigurationType
 from sentry.seer.autofix.constants import AutofixAutomationTuningSettings
 from sentry.seer.autofix.utils import AutofixStoppingPoint
 from sentry.seer.models.night_shift import (
@@ -966,6 +967,30 @@ class TestFixabilityScoreStrategy(NightShiftFixtures, TestCase, SnubaTestCase):
         assert null.id in result_ids
         # Low-scored issue (below threshold) is excluded entirely
         assert len(result) == 3
+
+    def test_includes_low_value_span_issues_via_second_query(self) -> None:
+        project = self.create_project()
+        error_group = self.create_group(project=project)
+        lvs_group = self.create_group(project=project, type=LowValueSpanConfigurationType.type_id)
+
+        with patch(
+            "sentry.tasks.seer.night_shift.simple_triage.search.backend.query"
+        ) as mock_query:
+            mock_query.side_effect = [
+                Mock(results=[error_group]),
+                Mock(results=[lvs_group]),
+            ]
+            result = fixability_score_strategy([project], max_candidates=10)
+
+        assert {c.group.id for c in result} == {error_group.id, lvs_group.id}
+
+        assert mock_query.call_count == 2
+        default_filters = mock_query.call_args_list[0].kwargs["search_filters"]
+        assert not any(sf.key.name == "issue.type" for sf in default_filters)
+        lvs_filters = mock_query.call_args_list[1].kwargs["search_filters"]
+        type_filters = [sf for sf in lvs_filters if sf.key.name == "issue.type"]
+        assert len(type_filters) == 1
+        assert type_filters[0].value.raw_value == [LowValueSpanConfigurationType.type_id]
 
     def test_per_project_fetch_limit_scales_with_max_candidates(self) -> None:
         project = self.create_project()

@@ -8,8 +8,9 @@ import sentry_sdk
 
 from sentry import search
 from sentry.api.event_search import SearchFilter, SearchKey, SearchValue
-from sentry.models.group import GroupStatus
+from sentry.models.group import Group, GroupStatus
 from sentry.models.project import Project
+from sentry.processing_errors.grouptype import LowValueSpanConfigurationType
 from sentry.seer.autofix.constants import FixabilityScoreThresholds
 from sentry.seer.autofix.utils import is_issue_category_eligible
 from sentry.snuba.referrer import Referrer
@@ -69,32 +70,53 @@ def _fetch_and_score(
     fixability), then backfilled with unscored issues in their original recommended
     sort order.
     """
-    result = search.backend.query(
-        projects=projects,
-        sort_by="recommended",
-        limit=fetch_limit,
-        search_filters=[
-            SearchFilter(SearchKey("status"), "=", SearchValue([GroupStatus.UNRESOLVED])),
-            SearchFilter(SearchKey("issue.seer_last_run"), "=", SearchValue("")),
-        ],
-        referrer=Referrer.SEER_NIGHT_SHIFT_FIXABILITY_SCORE_STRATEGY.value,
+    base_filters = [
+        SearchFilter(SearchKey("status"), "=", SearchValue([GroupStatus.UNRESOLVED])),
+        SearchFilter(SearchKey("issue.seer_last_run"), "=", SearchValue("")),
+    ]
+
+    def _query(extra_filters: list[SearchFilter]) -> list[Group]:
+        return list(
+            search.backend.query(
+                projects=projects,
+                sort_by="recommended",
+                limit=fetch_limit,
+                search_filters=base_filters + extra_filters,
+                referrer=Referrer.SEER_NIGHT_SHIFT_FIXABILITY_SCORE_STRATEGY.value,
+            ).results
+        )
+
+    # Low-value-span issues are hidden from the default search (in_default_search
+    # is False and CONFIGURATION is dropped from the default fan-out), so they
+    # need their own explicit issue.type query. Disjoint from the default set.
+    groups = _query([])
+    groups.extend(
+        _query(
+            [
+                SearchFilter(
+                    SearchKey("issue.type"),
+                    "=",
+                    SearchValue([LowValueSpanConfigurationType.type_id]),
+                )
+            ]
+        )
     )
 
-    skipped_ids = recently_skipped(g.id for g in result.results)
+    skipped_ids = recently_skipped(g.id for g in groups)
 
     logger.info(
         "night_shift.search_results",
         extra={
             "num_projects": len(projects),
-            "num_results": len(result.results),
+            "num_results": len(groups),
             "num_skip_filtered": len(skipped_ids),
-            "num_kept_after_skip_filter": len(result.results) - len(skipped_ids),
+            "num_kept_after_skip_filter": len(groups) - len(skipped_ids),
         },
     )
 
     scored: list[ScoredCandidate] = []
     unscored: list[ScoredCandidate] = []
-    for group in result.results:
+    for group in groups:
         if group.id in skipped_ids:
             continue
         if not is_issue_category_eligible(group):
