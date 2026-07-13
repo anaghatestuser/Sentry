@@ -566,7 +566,6 @@ def org_top_issues(
     projects: Sequence[Project],
     sort_by: str,
     referrer: str,
-    limit: int = 100,
 ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[Group, int]]]]:
     """
     Fetch top issues (error + performance) for all org projects using the search backend.
@@ -576,6 +575,7 @@ def org_top_issues(
     """
     op = "weekly_reports.org_top_issues"
     with start_span(op=op, name=op):
+        limit = min(3 * len(projects), 1000)
         result = search.backend.query(
             projects=projects,
             sort_by=sort_by,
