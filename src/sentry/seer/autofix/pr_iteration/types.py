@@ -77,6 +77,11 @@ class UserUIFeedbackSource(FeedbackSourceBase):
 
 class _GithubPrCommentFeedbackSourceBase(FeedbackSourceBase):
     comment: Mapping[str, Any]
+    # The "owner/repo" slug (``Repository.name``) the comment lives on, captured
+    # at trigger time so completion handling can rebuild the SCM client for the
+    # right repo without re-deriving it from the comment URL. Optional so blobs
+    # serialized before this field existed still parse.
+    repo_name: str | None = None
     # Derived from `comment` by `_parse_comment` — the single place a comment is
     # turned into feedback. Declared as a field (default "") so it serializes,
     # mirroring `CheckSuiteFeedbackSource.app_name`.

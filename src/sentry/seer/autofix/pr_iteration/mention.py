@@ -72,9 +72,9 @@ def _dispatch_autofix_iteration_from_comment(
     try:
         source: GithubPrCommentFeedbackSource | GithubPrReviewCommentFeedbackSource
         if source_type == "github-pr-review-comment":
-            source = GithubPrReviewCommentFeedbackSource(comment=comment)
+            source = GithubPrReviewCommentFeedbackSource(comment=comment, repo_name=repo.name)
         else:
-            source = GithubPrCommentFeedbackSource(comment=comment)
+            source = GithubPrCommentFeedbackSource(comment=comment, repo_name=repo.name)
         feedback = Feedback(source=source)
     except ValidationError:
         logger.debug("autofix.pr_iteration.comment_trigger.skipped_not_command", extra=log_extra)
