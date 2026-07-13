@@ -15,6 +15,8 @@ from snuba_sdk.orderby import Direction, LimitBy, OrderBy
 from snuba_sdk.query import Join, Limit, Query
 from snuba_sdk.relationships import Relationship
 
+from sentry import search
+from sentry.api.event_search import SearchFilter, SearchKey, SearchValue
 from sentry.constants import DataCategory
 from sentry.issues.grouptype import (
     PERFORMANCE_ISSUE_CATEGORIES,
@@ -166,8 +168,6 @@ def project_key_errors(
                 },
             )
 
-        # Set project_ctx.key_errors_by_id to be an array of (group_id, count) for now.
-        # We will query the group history later on in `fetch_key_error_groups`, batched in a per-organization basis
         return query_result
 
 
@@ -420,7 +420,6 @@ def project_key_performance_issues(ctx: OrganizationReportContext, project: Proj
             type__lt=2000,
         ).order_by("-times_seen")[:50]
 
-        # Django doesn't have a .limit function, and this will actually do its magic to use the LIMIT statement.
         groups = list(groups_qs)
         group_id_to_group = {group.id: group for group in groups}
 
@@ -479,7 +478,6 @@ def _project_key_performance_issues_snuba(
     referrer: str,
     group_ids: list[int],
 ) -> list[dict[str, Any]]:
-    # Fine grained query for 3 most frequent events happened during last week.
     query = Query(
         match=Entity("search_issues"),
         select=[
@@ -557,8 +555,153 @@ def _project_key_performance_issues_eap(
     return normalized_rows
 
 
+def org_top_issues(
+    ctx: OrganizationReportContext,
+    projects: Sequence[Project],
+    sort_by: str,
+    referrer: str,
+) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[Group, int]]]]:
+    """
+    Fetch top issues (error + performance) for all org projects using the search backend.
+    Returns:
+      - errors_by_project: {project_id: [(group_id, count), ...]} (top 5 per project)
+      - perf_by_project: {project_id: [(Group, count), ...]} (top 5 per project)
+    """
+    op = "weekly_reports.org_top_issues"
+    with start_span(op=op, name=op):
+        limit = min(3 * len(projects), 1000)
+        result = search.backend.query(
+            projects=projects,
+            sort_by=sort_by,
+            limit=limit,
+            search_filters=[
+                SearchFilter(SearchKey("status"), "=", SearchValue([GroupStatus.UNRESOLVED])),
+            ],
+            date_from=ctx.start,
+            date_to=ctx.end,
+            referrer=referrer,
+        )
+
+        groups = result.results
+        if not groups:
+            return {}, {}
+
+        error_groups: list[Group] = []
+        perf_groups: list[Group] = []
+        for group in groups:
+            if group.type is None:
+                error_groups.append(group)
+                continue
+            try:
+                cat = group.issue_category
+            except InvalidGroupTypeError:
+                continue
+            if cat == GroupCategory.ERROR:
+                error_groups.append(group)
+            elif cat == GroupCategory.PERFORMANCE or cat in PERFORMANCE_ISSUE_CATEGORIES:
+                perf_groups.append(group)
+
+        error_counts: dict[int, int] = {}
+        perf_counts: dict[int, int] = {}
+
+        if error_groups:
+            error_counts = _count_error_events(
+                ctx,
+                project_ids=list({g.project_id for g in error_groups}),
+                group_ids=[g.id for g in error_groups],
+                referrer=referrer,
+            )
+
+        if perf_groups:
+            perf_counts = _count_search_issue_events(
+                ctx,
+                project_ids=list({g.project_id for g in perf_groups}),
+                group_ids=[g.id for g in perf_groups],
+                referrer=referrer,
+            )
+
+        errors_by_project: dict[int, list[tuple[int, int]]] = {}
+        for group in error_groups:
+            count = error_counts.get(group.id, 0)
+            pid = group.project_id
+            if pid not in errors_by_project:
+                errors_by_project[pid] = []
+            if len(errors_by_project[pid]) < 5:
+                errors_by_project[pid].append((group.id, count))
+
+        perf_by_project: dict[int, list[tuple[Group, int]]] = {}
+        for group in perf_groups:
+            count = perf_counts.get(group.id, 0)
+            pid = group.project_id
+            if pid not in perf_by_project:
+                perf_by_project[pid] = []
+            if len(perf_by_project[pid]) < 5:
+                perf_by_project[pid].append((group, count))
+
+        return errors_by_project, perf_by_project
+
+
+def _count_error_events(
+    ctx: OrganizationReportContext,
+    project_ids: list[int],
+    group_ids: list[int],
+    referrer: str,
+) -> dict[int, int]:
+    """Count error-level events per group from the events dataset for the report period."""
+    query = Query(
+        match=Entity("events"),
+        select=[Column("group_id"), Function("count", [])],
+        where=[
+            Condition(Column("timestamp"), Op.GTE, ctx.start),
+            Condition(Column("timestamp"), Op.LT, ctx.end),
+            Condition(Column("project_id"), Op.IN, project_ids),
+            Condition(Column("group_id"), Op.IN, group_ids),
+            Condition(Column("level"), Op.EQ, "error"),
+        ],
+        groupby=[Column("group_id")],
+        limit=Limit(len(group_ids)),
+    )
+    request = Request(
+        dataset=Dataset.Events.value,
+        app_id="reports",
+        query=query,
+        tenant_ids={"organization_id": ctx.organization.id},
+    )
+    rows = raw_snql_query(request, referrer=referrer)["data"]
+    return {row["group_id"]: row["count()"] for row in rows}
+
+
+def _count_search_issue_events(
+    ctx: OrganizationReportContext,
+    project_ids: list[int],
+    group_ids: list[int],
+    referrer: str,
+) -> dict[int, int]:
+    """Count performance issue events per group from the search_issues dataset for the report period."""
+    query = Query(
+        match=Entity("search_issues"),
+        select=[Column("group_id"), Function("count", [])],
+        where=[
+            Condition(Column("timestamp"), Op.GTE, ctx.start),
+            Condition(Column("timestamp"), Op.LT, ctx.end),
+            Condition(Column("project_id"), Op.IN, project_ids),
+            Condition(Column("group_id"), Op.IN, group_ids),
+        ],
+        groupby=[Column("group_id")],
+        limit=Limit(len(group_ids)),
+    )
+    request = Request(
+        dataset=Dataset.IssuePlatform.value,
+        app_id="reports",
+        query=query,
+        tenant_ids={"organization_id": ctx.organization.id},
+    )
+    rows = raw_snql_query(request, referrer=referrer)["data"]
+    return {row["group_id"]: row["count()"] for row in rows}
+
+
 def fetch_key_error_groups(ctx: OrganizationReportContext) -> None:
-    # Organization pass. Depends on project_key_errors.
+    # Organization pass. Depends on org_top_issues populating key_errors_by_id.
     all_key_error_group_ids = []
     for project_ctx in ctx.projects_context_map.values():
         all_key_error_group_ids.extend([group_id for group_id, _ in project_ctx.key_errors_by_id])
@@ -584,7 +727,7 @@ def fetch_key_error_groups(ctx: OrganizationReportContext) -> None:
 
 
 def fetch_key_performance_issue_groups(ctx: OrganizationReportContext):
-    # Organization pass. Depends on project_key_performance_issue.
+    # Organization pass. Depends on org_top_issues populating key_performance_issues.
     all_groups = []
     for project_ctx in ctx.projects_context_map.values():
         all_groups.extend([group for group, count in project_ctx.key_performance_issues])

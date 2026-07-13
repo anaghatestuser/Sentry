@@ -38,6 +38,7 @@ from sentry.tasks.summaries.utils import (
     _project_key_performance_issues_snuba,
     fetch_past_resolved_issue_links,
     org_key_errors,
+    org_top_issues,
     organization_project_issue_summaries,
     project_key_errors,
     project_past_resolved_issues,
@@ -592,6 +593,50 @@ class WeeklyReportsTest(
         assert int(snuba_rows[1]["group_id"]) == perf_group_2.id
         assert int(snuba_rows[1]["count()"]) == 1
 
+    @freeze_time(before_now(days=2).replace(hour=0, minute=0, second=0, microsecond=0))
+    def test_org_top_issues_filters_resolved(self) -> None:
+        self.project.first_event = self.now - timedelta(days=3)
+        self.project.save()
+        min_ago = (self.now - timedelta(minutes=1)).isoformat()
+        event1 = self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "message",
+                "timestamp": min_ago,
+                "fingerprint": ["group-1"],
+            },
+            project_id=self.project.id,
+            default_event_type=EventType.DEFAULT,
+        )
+        event2 = self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "message": "message",
+                "timestamp": min_ago,
+                "fingerprint": ["group-2"],
+            },
+            project_id=self.project.id,
+            default_event_type=EventType.DEFAULT,
+        )
+        group2 = event2.group
+        group2.status = GroupStatus.RESOLVED
+        group2.substatus = None
+        group2.resolved_at = self.now - timedelta(minutes=1)
+        group2.save()
+
+        timestamp = self.now.timestamp()
+        ctx = OrganizationReportContext(timestamp, ONE_DAY * 7, self.organization)
+        errors_by_project, _perf_by_project = org_top_issues(
+            ctx,
+            [self.project],
+            sort_by="freq",
+            referrer=Referrer.REPORTS_TOP_ISSUES.value,
+        )
+        assert self.project.id in errors_by_project
+        error_group_ids = {gid for gid, _ in errors_by_project[self.project.id]}
+        assert event1.group.id in error_group_ids
+        assert event2.group.id not in error_group_ids
+
     @mock.patch("sentry.analytics.record")
     @mock.patch("sentry.tasks.summaries.weekly_reports.MessageBuilder")
     def test_message_builder_simple(
@@ -766,7 +811,7 @@ class WeeklyReportsTest(
 
     @mock.patch("sentry.tasks.summaries.weekly_reports.MessageBuilder")
     def test_message_builder_filter_to_error_level(self, message_builder: mock.MagicMock) -> None:
-        """Test that we filter non-error level issues out of key errors"""
+        """Test that legacy path filters non-error level issues out of key errors"""
         user = self.create_user()
         self.create_member(teams=[self.team], user=user, organization=self.organization)
         self.store_event(
@@ -813,6 +858,66 @@ class WeeklyReportsTest(
                 "total_substatus_count": 2,
             }
             assert len(context["key_errors"]) == 1
+
+    @with_feature("organizations:weekly-report-top-issues")
+    @mock.patch("sentry.tasks.summaries.weekly_reports.MessageBuilder")
+    def test_message_builder_includes_all_error_category_issues(
+        self, message_builder: mock.MagicMock
+    ) -> None:
+        """Test that top-issues path includes all error-category issues regardless of event level"""
+        user = self.create_user()
+        self.create_member(teams=[self.team], user=user, organization=self.organization)
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "message",
+                "timestamp": self.three_days_ago.isoformat(),
+                "fingerprint": ["group-1"],
+                "level": "info",
+            },
+            project_id=self.project.id,
+            default_event_type=EventType.DEFAULT,
+        )
+
+        self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "message": "message",
+                "timestamp": self.three_days_ago.isoformat(),
+                "fingerprint": ["group-2"],
+                "level": "error",
+            },
+            project_id=self.project.id,
+            default_event_type=EventType.DEFAULT,
+        )
+        self.store_event_outcomes(
+            self.organization.id, self.project.id, self.three_days_ago, num_times=2
+        )
+        self.store_event_outcomes(
+            self.organization.id,
+            self.project.id,
+            self.three_days_ago,
+            num_times=10,
+            category=DataCategory.TRANSACTION,
+        )
+
+        prepare_organization_report(
+            self.now.timestamp(), ONE_DAY * 7, self.organization.id, self._dummy_batch_id
+        )
+
+        for call_args in message_builder.call_args_list:
+            message_params = call_args.kwargs
+            context = message_params["context"]
+
+            assert context["organization"] == self.organization
+            assert context["issue_summary"] == {
+                "escalating_substatus_count": 0,
+                "new_substatus_count": 2,
+                "ongoing_substatus_count": 0,
+                "regression_substatus_count": 0,
+                "total_substatus_count": 2,
+            }
+            assert len(context["key_errors"]) == 2
 
     @mock.patch("sentry.analytics.record")
     @mock.patch("sentry.tasks.summaries.weekly_reports.MessageBuilder")
