@@ -14,6 +14,7 @@ from django.http import HttpHeaders
 from django.urls import resolve
 from django.utils.crypto import constant_time_compare
 from django.utils.encoding import force_str
+from jwt import PyJWTError
 from rest_framework.authentication import (
     BaseAuthentication,
     BasicAuthentication,
@@ -45,6 +46,7 @@ from sentry.sentry_apps.models.sentry_app import SentryApp
 from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallation
 from sentry.sentry_apps.token_exchange.util import GrantTypes
 from sentry.silo.base import SiloLimit, SiloMode
+from sentry.types.token import SENTRY_AGENT_TOKEN_PREFIX
 from sentry.users.models.user import User
 from sentry.users.services.user import RpcUser
 from sentry.users.services.user.service import user_service
@@ -520,7 +522,7 @@ class UserAuthTokenAuthentication(StandardAuthentication):
             return True
 
         token_str = force_str(auth[1])
-        return not token_str.startswith(SENTRY_ORG_AUTH_TOKEN_PREFIX)
+        return not token_str.startswith((SENTRY_ORG_AUTH_TOKEN_PREFIX, SENTRY_AGENT_TOKEN_PREFIX))
 
     def authenticate_token(self, request: Request, token_str: str) -> tuple[Any, Any]:
         user: AnonymousUser | User | RpcUser | None = AnonymousUser()
@@ -603,6 +605,47 @@ class UserAuthTokenAuthentication(StandardAuthentication):
             api_token_type=self.token_name,
             api_token_is_sentry_app=getattr(user, "is_sentry_app", False),
         )
+
+
+@AuthenticationSiloLimit(SiloMode.CELL, SiloMode.CONTROL)
+class AgentTokenAuthentication(StandardAuthentication):
+    """Authenticates the Seer agent's short-lived capability token: a Sentry-signed JWT
+    (see ``sentry.seer.agent_token``) carrying the ``sntryag_`` prefix, not a stored
+    ``ApiToken``."""
+
+    token_name = b"bearer"
+
+    def accepts_auth(self, auth: list[bytes]) -> bool:
+        if not super().accepts_auth(auth) or len(auth) != 2:
+            return False
+        return force_str(auth[1]).startswith(SENTRY_AGENT_TOKEN_PREFIX)
+
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
+        # API-only credential: the token's de-escalated scopes are enforced by the DRF
+        # permission layer, so it must never act as a session on web views that gate
+        # solely on is_authenticated.
+        if not request.path.startswith("/api/"):
+            return None
+        return super().authenticate(request)
+
+    def authenticate_token(self, request: Request, token_str: str) -> tuple[Any, Any]:
+        from sentry.seer import agent_token
+
+        try:
+            claims = agent_token.decode_agent_token(token_str)
+            user_id = int(claims["sub"])
+            # Building the token casts org and scopes too, so any missing/mis-typed claim
+            # in a signed token is a clean 401 here, not a 500 downstream.
+            auth_token = agent_token.build_authenticated_token(claims)
+        except (PyJWTError, KeyError, ValueError, TypeError):
+            raise AuthenticationFailed("Invalid agent token")
+
+        user = user_service.get_user(user_id=user_id)
+        if user is None or not user.is_active or getattr(user, "is_suspended", False):
+            raise AuthenticationFailed("Invalid agent token")
+
+        agent_token.mark_agent_request(request, claims)
+        return self.transform_auth(user, auth_token, "api_token", api_token_type=self.token_name)
 
 
 @AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.CELL)
