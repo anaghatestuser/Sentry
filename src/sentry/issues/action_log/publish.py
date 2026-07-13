@@ -10,7 +10,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from sentry.hybridcloud.models.outbox import outbox_context
 from sentry.issues.action_log.types import (
@@ -80,6 +80,7 @@ def publish_action(
     project: Project,
     actor: GroupActionActor = SYSTEM_ACTOR,
     force_async_derived: bool = False,
+    idempotency_key: Optional[str] = None,
 ) -> None:
     """
     Record an issue action.
@@ -145,6 +146,9 @@ def publish_action(
         "force_async_derived": force_async_derived,
     }
 
+    if idempotency_key is not None:
+        payload["idempotency_key"] = idempotency_key
+
     outbox = CellOutbox(
         shard_scope=OutboxScope.GROUP_SCOPE,
         shard_identifier=group_id,
@@ -163,6 +167,7 @@ def publish_action_from_context(
     group_id: int,
     project: Project,
     force_async_derived: bool = False,
+    idempotency_key: Optional[str] = None,
 ) -> None:
     """
     Record an issue action using the current ActionContext. This is the primary API
@@ -188,6 +193,7 @@ def publish_action_from_context(
         project=project,
         actor=actor,
         force_async_derived=force_async_derived,
+        idempotency_key=idempotency_key,
     )
 
 
