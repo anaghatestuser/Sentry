@@ -357,6 +357,7 @@ def process_group_action_log_event(payload: GroupActionLogPayload, **kwds: Any) 
             actor_id=payload["actor_id"],
             source=payload["source"],
             data=payload["data"],
+            idempotency_key=payload.get("idempotency_key"),
         )
 
         # This receiver runs inside the outbox drain transaction
