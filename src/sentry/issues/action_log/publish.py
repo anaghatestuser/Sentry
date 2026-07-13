@@ -192,10 +192,8 @@ def publish_action_from_context(
 
 
 def publish_actions_from_context_bulk(
-    actions: Sequence[GroupAction],
+    actions: Sequence[tuple[GroupAction, Project, int]],
     *,
-    group_id: int,
-    project: Project,
     force_async_derived: bool = False,
 ) -> None:
     """
@@ -211,8 +209,7 @@ def publish_actions_from_context_bulk(
         logger.error(
             "publish_action_from_context_bulk called without ActionContext",
             extra={
-                "actions": [action.get_type().name.lower() for action in actions],
-                "group_id": str(group_id),
+                "actions": [ap[0].get_type().name.lower() for ap in actions],
             },
         )
         source: str = ActionSource.UNKNOWN
@@ -222,22 +219,22 @@ def publish_actions_from_context_bulk(
         actor = ctx.actor
 
     with outbox_context(flush=False):
-        for action in actions[:-1]:
+        for apg in actions[:-1]:
             publish_action(
-                action,
+                apg[0],
                 source=source,
-                group_id=group_id,
-                project=project,
+                group_id=apg[2],
+                project=apg[1],
                 actor=actor,
                 force_async_derived=force_async_derived,
             )
 
     # Flushes the outbox by default.
     publish_action(
-        actions[-1],
+        actions[-1][0],
         source=source,
-        group_id=group_id,
-        project=project,
+        group_id=actions[-1][2],
+        project=actions[-1][1],
         actor=actor,
         force_async_derived=force_async_derived,
     )
