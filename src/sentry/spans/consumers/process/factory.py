@@ -176,7 +176,7 @@ def process_batch(
             span_event = _PROCESS_SPAN_DECODER.decode(payload.value)
             decode_time += time.monotonic() - decode_start
 
-            if killswitches.value_matches(
+            if killswitch_config and killswitches.value_matches(
                 "spans.drop-in-buffer",
                 killswitch_config,
                 {
