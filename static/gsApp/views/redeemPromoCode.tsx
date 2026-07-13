@@ -2,14 +2,13 @@ import {useMutation} from '@tanstack/react-query';
 import {z} from 'zod';
 
 import {defaultFormOptions, setFieldErrors, useScrapsForm} from '@sentry/scraps/form';
-import {Flex} from '@sentry/scraps/layout';
-import {Text} from '@sentry/scraps/text';
+import {Container, Flex} from '@sentry/scraps/layout';
 
 import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
 import {fetchOrganizationDetails} from 'sentry/actionCreators/organization';
 import {Client} from 'sentry/api';
 import {SentryDocumentTitle} from 'sentry/components/sentryDocumentTitle';
-import {t, tct} from 'sentry/locale';
+import {t} from 'sentry/locale';
 import {fetchMutation} from 'sentry/utils/queryClient';
 import {RequestError} from 'sentry/utils/requestError/requestError';
 import {useRouteAnalyticsParams} from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
@@ -98,31 +97,25 @@ function RedeemPromoCode({subscription}: {subscription: Subscription}) {
         <div className="ref-redeem-code">
           <form.AppForm form={form}>
             <form.FieldGroup title={t('Redeem Promotional Code')}>
-              <form.AppField name="code">
-                {field => (
-                  <field.Layout.Row
-                    label={t('Promotional Code')}
-                    hintText={t(
-                      'Received a promotional code? Enter it here to apply credit to your organization.'
+              <Flex gap="md" width="100%" align="end">
+                <Container flex="1" minWidth={0}>
+                  <form.AppField name="code">
+                    {field => (
+                      <field.Layout.Row
+                        label={t('Promotional Code')}
+                        hintText={t(
+                          'Received a promotional code? Enter it here to apply credit to your organization.'
+                        )}
+                        required
+                      >
+                        <field.Input
+                          value={field.state.value}
+                          onChange={field.handleChange}
+                        />
+                      </field.Layout.Row>
                     )}
-                    required
-                  >
-                    <field.Input
-                      value={field.state.value}
-                      onChange={field.handleChange}
-                    />
-                  </field.Layout.Row>
-                )}
-              </form.AppField>
-
-              <Flex align="center" justify={accountCredit > 0 ? 'between' : 'end'}>
-                {accountCredit > 0 ? (
-                  <Text id="account-balance">
-                    {tct('Your account credit: $[credit]', {
-                      credit: String(accountCredit),
-                    })}
-                  </Text>
-                ) : null}
+                  </form.AppField>
+                </Container>
                 <form.SubmitButton>{t('Redeem')}</form.SubmitButton>
               </Flex>
             </form.FieldGroup>
