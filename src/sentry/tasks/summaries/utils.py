@@ -414,6 +414,9 @@ def project_key_performance_issues(ctx: OrganizationReportContext, project: Proj
     op = "weekly_reports.project_key_performance_issues"
 
     with start_span(op=op, name=op):
+        # Pick the 50 top frequent performance issues last seen within a month with the highest event count from all time.
+        # Then, we use this to join with snuba, hoping that the top 3 issue by volume counted in snuba would be within this list.
+        # We do this to limit the number of group_ids snuba has to join with.
         groups_qs = Group.objects.filter(
             project_id=project.id,
             status=GroupStatus.UNRESOLVED,
@@ -650,6 +653,7 @@ def _count_error_events(
     group_ids: list[int],
     referrer: str,
 ) -> dict[int, int]:
+    """Count error-level events per group from the events dataset for the report period."""
     query = Query(
         match=Entity("events"),
         select=[Column("group_id"), Function("count", [])],
@@ -679,6 +683,7 @@ def _count_search_issue_events(
     group_ids: list[int],
     referrer: str,
 ) -> dict[int, int]:
+    """Count performance issue events per group from the search_issues dataset for the report period."""
     query = Query(
         match=Entity("search_issues"),
         select=[Column("group_id"), Function("count", [])],
