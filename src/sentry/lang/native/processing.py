@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 import posixpath
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Generator
 
 import sentry_sdk
 from symbolic.debuginfo import normalize_debug_id
@@ -11,10 +11,11 @@ from symbolic.exceptions import ParseDebugIdError
 
 from sentry import options
 from sentry.lang.native.error import SymbolicationFailed, write_error
-from sentry.lang.native.symbolicator import FrameOrder, Symbolicator
+from sentry.lang.native.symbolicator import FrameOrder, Symbolicator, SymbolicatorFunction
 from sentry.lang.native.utils import (
     get_event_attachment,
     get_os_from_event,
+    has_native_stacktraces,
     image_name,
     is_applecrashreport_event,
     is_minidump_event,
@@ -620,19 +621,40 @@ def emit_apple_symbol_stats(apple_symbol_stats, data):
         )
 
 
+def get_native_symbolication_functions(
+    data: Mapping[str, Any], stacktraces: list[StacktraceInfo]
+) -> Generator[SymbolicatorFunction]:
+    """
+    Yields the symbolication functions that will process the event,
+    based on the Event `data` and the supplied `stacktraces`.
+    """
+    if is_minidump_event(data):
+        yield SymbolicatorFunction.minidump
+    elif is_applecrashreport_event(data):
+        yield SymbolicatorFunction.applecrashreport
+    elif is_native_event(data, stacktraces):
+        yield SymbolicatorFunction.native
+        return  # once is enough
+
+    if has_native_stacktraces(stacktraces):
+        yield SymbolicatorFunction.native
+
+
 def get_native_symbolication_function(
     data: Mapping[str, Any], stacktraces: list[StacktraceInfo]
-) -> Callable[[Symbolicator, Any], Any] | None:
+) -> SymbolicatorFunction | None:
     """
     Returns the appropriate symbolication function (or `None`) that will process
     the event, based on the Event `data`, and the supplied `stacktraces`.
+
+    This is a **legacy** function used for old tasks.
     """
     if is_minidump_event(data):
-        return process_minidump
+        return SymbolicatorFunction.minidump
     elif is_applecrashreport_event(data):
-        return process_applecrashreport
+        return SymbolicatorFunction.applecrashreport
     elif is_native_event(data, stacktraces):
-        return process_native_stacktraces
+        return SymbolicatorFunction.native
     else:
         return None
 
@@ -640,7 +662,7 @@ def get_native_symbolication_function(
 def get_required_attachment_types(data) -> set[str]:
     if is_minidump_event(data):
         return {MINIDUMP_ATTACHMENT_TYPE}
-    elif is_applecrashreport_event(data):
+    if is_applecrashreport_event(data):
         return {APPLECRASHREPORT_ATTACHMENT_TYPE}
     else:
         return set()
