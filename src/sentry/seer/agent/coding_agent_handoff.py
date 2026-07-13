@@ -26,8 +26,10 @@ from sentry.seer.autofix.coding_agent import (
     store_coding_agent_states_to_seer,
     validate_and_get_integration,
 )
+from sentry.seer.autofix.coding_agent_handoffs import create_seer_run_coding_agent_handoff
 from sentry.seer.autofix.utils import CodingAgentState, extract_api_error_message
-from sentry.seer.models import SeerApiError, SeerRepoDefinition
+from sentry.seer.models import SeerRepoDefinition
+from sentry.seer.models.run import SeerRunCodingAgentHandoff, SeerRunCodingAgentHandoffStatus
 from sentry.shared_integrations.exceptions import ApiError
 
 logger = logging.getLogger(__name__)
@@ -192,6 +194,8 @@ def launch_coding_agents(
             }
         )
 
+        create_seer_run_coding_agent_handoff(organization, run_id, coding_agent_state)
+
     # Store the coding agent states to Seer
     try:
         store_coding_agent_states_to_seer(
@@ -199,7 +203,7 @@ def launch_coding_agents(
             coding_agent_states=states_to_store,
             organization_id=organization.id,
         )
-    except SeerApiError:
+    except Exception:
         logger.exception(
             "explorer.coding_agent.seer_storage_error",
             extra={
@@ -208,6 +212,13 @@ def launch_coding_agents(
                 "repos": [f"{r.owner}/{r.name}" for r in repos],
             },
         )
+        try:
+            SeerRunCodingAgentHandoff.objects.filter(
+                agent_id__in=[state.id for state in states_to_store],
+                seer_run__organization_id=organization.id,
+            ).update(status=SeerRunCodingAgentHandoffStatus.FAILED)
+        except Exception:
+            logger.exception("seer.coding_agent_handoff.mark_failed_error")
 
     logger.info(
         "explorer.coding_agent.launch_result",
