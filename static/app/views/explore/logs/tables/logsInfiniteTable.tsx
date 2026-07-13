@@ -29,6 +29,9 @@ import type {Event} from 'sentry/types/event';
 import type {TagCollection} from 'sentry/types/group';
 import {LogsAnalyticsPageSource} from 'sentry/utils/analytics/logsAnalyticsEvent';
 import {defined} from 'sentry/utils/defined';
+import type {EventsMetaType} from 'sentry/utils/discover/eventView';
+import type {ColumnType} from 'sentry/utils/discover/fields';
+import {FieldValueType} from 'sentry/utils/fields';
 import {useDimensions} from 'sentry/utils/useDimensions';
 import {useElementOffset} from 'sentry/utils/useElementOffset';
 import {
@@ -113,6 +116,7 @@ type LogsTableProps = {
   showCellActions?: boolean;
   showExploreSimilarSpansLink?: boolean;
   stringAttributes?: TagCollection;
+  validatedFieldTypes?: Partial<Record<string, FieldValueType>>;
 };
 
 const {info, fmt} = Sentry.logger;
@@ -132,6 +136,7 @@ export function LogsInfiniteTable({
   additionalData,
   showCellActions,
   showExploreSimilarSpansLink,
+  validatedFieldTypes = {},
 }: LogsTableProps) {
   const fields = useQueryParamsFields();
   const search = useQueryParamsSearch();
@@ -140,7 +145,7 @@ export function LogsInfiniteTable({
   const {
     isPending,
     isEmpty,
-    meta,
+    meta: rawMeta,
     data: originalData,
     isError,
     fetchNextPage,
@@ -154,6 +159,14 @@ export function LogsInfiniteTable({
     resumeAutoFetch,
     totalPayloadBytes,
   } = useLogsPageDataQueryResult();
+  const meta = useMemo(
+    () =>
+      addValidatedFieldTypesToLogsMeta({
+        meta: rawMeta,
+        validatedFieldTypes,
+      }),
+    [rawMeta, validatedFieldTypes]
+  );
 
   const baseData = localOnlyItemFilters?.filteredItems ?? originalData;
   const baseDataLength = useBox(baseData.length);
@@ -545,6 +558,7 @@ export function LogsInfiniteTable({
             numberAttributes={numberAttributes}
             stringAttributes={stringAttributes}
             booleanAttributes={booleanAttributes}
+            validatedFieldTypes={validatedFieldTypes}
             onResizeMouseDown={onResizeMouseDown}
           />
         )}
@@ -676,8 +690,12 @@ function LogsTableHeader({
   booleanAttributes,
   numberAttributes,
   stringAttributes,
+  validatedFieldTypes = {},
   onResizeMouseDown,
-}: Pick<LogsTableProps, 'numberAttributes' | 'stringAttributes' | 'booleanAttributes'> & {
+}: Pick<
+  LogsTableProps,
+  'numberAttributes' | 'stringAttributes' | 'booleanAttributes' | 'validatedFieldTypes'
+> & {
   isFrozen: boolean;
   onResizeMouseDown: (e: React.MouseEvent<HTMLDivElement>, index: number) => void;
 }) {
@@ -696,7 +714,7 @@ function LogsTableHeader({
         {fields.map((field, index) => {
           const direction = sortBys.find(s => s.field === field)?.kind;
 
-          const fieldType = meta?.fields?.[field];
+          const fieldType = validatedFieldTypes[field] ?? meta?.fields?.[field];
           const align = logsFieldAlignment(field, fieldType);
           const headerLabel = getTableHeaderLabel(
             field,
@@ -815,6 +833,33 @@ export function LoadingRenderer({
       </Stack>
     </TableStatus>
   );
+}
+
+export function addValidatedFieldTypesToLogsMeta({
+  meta,
+  validatedFieldTypes,
+}: {
+  meta: EventsMetaType | undefined;
+  validatedFieldTypes: Partial<Record<string, FieldValueType>>;
+}): EventsMetaType {
+  const fields: Record<string, ColumnType> = {...meta?.fields};
+
+  for (const [field, fieldType] of Object.entries(validatedFieldTypes)) {
+    const columnType = fieldValueTypeToColumnType(fieldType);
+    if (columnType) {
+      fields[field] = columnType;
+    }
+  }
+
+  return {...meta, fields, units: meta?.units ?? {}};
+}
+
+function fieldValueTypeToColumnType(fieldType?: FieldValueType): ColumnType | undefined {
+  if (!fieldType || fieldType === FieldValueType.NEVER) {
+    return undefined;
+  }
+
+  return fieldType;
 }
 
 const StyledLoadingIndicator = styled(LoadingIndicator)<{
