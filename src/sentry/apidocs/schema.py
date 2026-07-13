@@ -1,6 +1,8 @@
 from drf_spectacular.openapi import AutoSchema
 from drf_spectacular.plumbing import get_doc
 
+from sentry.api.helpers.deprecation import OPENAPI_DEPRECATED_ATTR
+
 
 class SentrySchema(AutoSchema):
     """DRF Documentation Schema for sentry endpoints"""
@@ -26,3 +28,15 @@ class SentrySchema(AutoSchema):
         if len(docstring.splitlines()) > 1:
             return docstring
         return super().get_description()
+
+    def is_deprecated(self) -> bool:
+        if super().is_deprecated():
+            return True
+
+        func = self.view_func
+        while func is not None:
+            if getattr(func, OPENAPI_DEPRECATED_ATTR, False):
+                return True
+            func = getattr(func, "__wrapped__", None)
+
+        return False

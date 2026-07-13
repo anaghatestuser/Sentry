@@ -22,6 +22,7 @@ from sentry.utils.settings import is_self_hosted
 GONE_MESSAGE = {"message": "This API no longer exists."}
 DEPRECATION_HEADER = "X-Sentry-Deprecation-Date"
 SUGGESTED_API_HEADER = "X-Sentry-Replacement-Endpoint"
+OPENAPI_DEPRECATED_ATTR = "_sentry_openapi_deprecated"
 
 
 logger = logging.getLogger(__name__)
@@ -226,6 +227,8 @@ def deprecated(
 
             return response
 
+        if not url_names:
+            setattr(endpoint_method, OPENAPI_DEPRECATED_ATTR, True)
         return endpoint_method
 
     return decorator
