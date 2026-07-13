@@ -6,6 +6,7 @@ import {
 } from 'sentry/views/insights/pages/agents/utils/aiMessageNormalizer';
 import {
   AGENT_NAME_FIELDS,
+  getIsEmbeddingNode,
   getStringAttr,
   hasError,
 } from 'sentry/views/insights/pages/agents/utils/aiTraceNodes';
@@ -77,6 +78,10 @@ export function partitionSpansByType(nodes: AITraceSpanNode[]): {
   const toolSpans: AITraceSpanNode[] = [];
 
   for (const node of nodes) {
+    if (getIsEmbeddingNode(node)) {
+      continue;
+    }
+
     const opType = getGenAiOpType(node);
     if (getIsAiGenerationSpan(opType)) {
       generationSpans.push(node);
@@ -148,8 +153,10 @@ export function mergeEmptyTurns(turns: ConversationTurn[]): ConversationTurn[] {
   const result: ConversationTurn[] = [];
   let pendingToolCalls: ToolCall[] = [];
   let pendingToolSpanNodes: AITraceSpanNode[] = [];
+  let lastSeenTurn: ConversationTurn | null = null;
 
   for (const turn of turns) {
+    lastSeenTurn = turn;
     const allToolCalls = [...pendingToolCalls, ...turn.toolCalls];
     const allToolSpanNodes = [...pendingToolSpanNodes, ...(turn.toolSpanNodes ?? [])];
 
@@ -157,27 +164,57 @@ export function mergeEmptyTurns(turns: ConversationTurn[]): ConversationTurn[] {
       result.push({...turn, toolCalls: allToolCalls, toolSpanNodes: allToolSpanNodes});
       pendingToolCalls = [];
       pendingToolSpanNodes = [];
-    } else if (allToolCalls.length > 0 || allToolSpanNodes.length > 0) {
-      if (turn.userContent) {
-        result.push({...turn, toolCalls: [], toolSpanNodes: []});
+    } else if (!turn.userContent) {
+      const previousTurn = result.at(-1);
+      if (
+        previousTurn?.assistantContent === EMPTY_TEXT_CONTENT &&
+        !previousTurn.userContent
+      ) {
+        result.splice(-1, 1, {
+          ...turn,
+          assistantContent: EMPTY_TEXT_CONTENT,
+          toolCalls: [...previousTurn.toolCalls, ...allToolCalls],
+          toolSpanNodes: [...(previousTurn.toolSpanNodes ?? []), ...allToolSpanNodes],
+        });
+      } else {
+        result.push({
+          ...turn,
+          assistantContent: EMPTY_TEXT_CONTENT,
+          toolCalls: allToolCalls,
+          toolSpanNodes: allToolSpanNodes,
+        });
       }
+      pendingToolCalls = [];
+      pendingToolSpanNodes = [];
+    } else if (allToolCalls.length > 0 || allToolSpanNodes.length > 0) {
+      result.push({...turn, toolCalls: [], toolSpanNodes: []});
       pendingToolCalls = allToolCalls;
       pendingToolSpanNodes = allToolSpanNodes;
-    } else if (turn.userContent) {
+    } else {
       result.push({...turn, toolCalls: allToolCalls, toolSpanNodes: allToolSpanNodes});
       pendingToolCalls = [];
       pendingToolSpanNodes = [];
     }
   }
 
-  // Flush any remaining pending tool calls as a tool-call-only turn
+  // Flush any remaining pending tool calls as a tool-call-only turn.
   const lastTurn = result.at(-1);
-  if (pendingToolCalls.length > 0 && lastTurn) {
-    result[result.length - 1] = {
-      ...lastTurn,
-      toolCalls: [...lastTurn.toolCalls, ...pendingToolCalls],
-      toolSpanNodes: [...(lastTurn.toolSpanNodes ?? []), ...pendingToolSpanNodes],
-    };
+  if (pendingToolCalls.length > 0) {
+    if (lastTurn) {
+      result.splice(-1, 1, {
+        ...lastTurn,
+        toolCalls: [...lastTurn.toolCalls, ...pendingToolCalls],
+        toolSpanNodes: [...(lastTurn.toolSpanNodes ?? []), ...pendingToolSpanNodes],
+      });
+    } else if (lastSeenTurn) {
+      result.push({
+        ...lastSeenTurn,
+        userContent: null,
+        assistantContent: EMPTY_TEXT_CONTENT,
+        toolCalls: pendingToolCalls,
+        toolSpanNodes: pendingToolSpanNodes,
+      });
+    }
   }
 
   return result;
@@ -263,7 +300,32 @@ export function turnsToMessages(turns: ConversationTurn[]): ConversationMessage[
   }
 
   messages.sort((a, b) => a.timestamp - b.timestamp);
-  return messages;
+  return foldConsecutiveEmptyAssistantMessages(messages);
+}
+
+function foldConsecutiveEmptyAssistantMessages(
+  messages: ConversationMessage[]
+): ConversationMessage[] {
+  const foldedMessages: ConversationMessage[] = [];
+
+  for (const message of messages) {
+    const previousMessage = foldedMessages.at(-1);
+    if (
+      previousMessage?.role === 'assistant' &&
+      message.role === 'assistant' &&
+      previousMessage.content === EMPTY_TEXT_CONTENT &&
+      message.content === EMPTY_TEXT_CONTENT
+    ) {
+      foldedMessages.splice(-1, 1, {
+        ...message,
+        toolCalls: [...(previousMessage.toolCalls ?? []), ...(message.toolCalls ?? [])],
+      });
+    } else {
+      foldedMessages.push(message);
+    }
+  }
+
+  return foldedMessages;
 }
 
 function findToolSpansBetween(
@@ -415,6 +477,30 @@ function getNodeEndTimestamp(node: AITraceSpanNode): number {
     return node.value.timestamp;
   }
   return 0;
+}
+
+/**
+ * Converts raw tool span nodes into ToolCall objects for direct rendering.
+ * Use this when there are no generation spans to anchor tool calls (e.g. when
+ * all generation spans lack message content, or when only tool spans are present).
+ */
+export function buildToolCallsFromSpans(spans: AITraceSpanNode[]): ToolCall[] {
+  return spans.flatMap(span => {
+    const name = getStringAttr(span, SpanFields.GEN_AI_TOOL_NAME);
+    if (!name) {
+      return [];
+    }
+    const start = getNodeStartTimestamp(span);
+    const end = getNodeEndTimestamp(span);
+    const duration = end > start ? end - start : undefined;
+    const toolCall: ToolCall = {
+      name,
+      nodeId: span.id,
+      hasError: hasError(span),
+      duration,
+    };
+    return [toolCall];
+  });
 }
 
 function getGenAiOpType(node: AITraceSpanNode): string | undefined {

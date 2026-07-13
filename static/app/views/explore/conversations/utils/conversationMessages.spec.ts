@@ -1,7 +1,9 @@
+import {EMPTY_TEXT_CONTENT} from 'sentry/views/insights/pages/agents/utils/aiMessageNormalizer';
 import {SpanFields} from 'sentry/views/insights/types';
 
 import {
   buildConversationTurns,
+  buildToolCallsFromSpans,
   extractMessagesFromNodes,
   getInputMessageStats,
   getNodeTimestamp,
@@ -506,6 +508,20 @@ describe('conversationMessages utilities', () => {
       expect(result.generationSpans).toHaveLength(1);
       expect(result.toolSpans).toHaveLength(0);
     });
+
+    it('filters embedding spans out of conversation messages', () => {
+      const embeddingNode = createMockNode({
+        id: 'embedding-1',
+        attributes: {
+          [SpanFields.GEN_AI_OPERATION_NAME]: 'embeddings',
+        },
+      });
+      const genNode = createMockNode({id: 'gen-1'});
+
+      const result = partitionSpansByType([embeddingNode, genNode] as any);
+
+      expect(result.generationSpans.map(span => span.id)).toEqual(['gen-1']);
+    });
   });
 
   describe('buildConversationTurns', () => {
@@ -567,7 +583,7 @@ describe('conversationMessages utilities', () => {
       expect(merged[1]?.toolCalls.map(t => t.name)).toEqual(['search', 'calc']);
     });
 
-    it('chains multiple empty turns', () => {
+    it('surfaces empty LLM calls while carrying pending tool calls to them', () => {
       const turns = [
         makeTurn({
           generation: {id: 'gen-1'} as any,
@@ -588,19 +604,54 @@ describe('conversationMessages utilities', () => {
 
       const merged = mergeEmptyTurns(turns);
 
-      // Turn 1 keeps user content but no tool calls (they moved to turn 3)
-      // Turn 2 is skipped (no user content, no assistant content)
-      // Turn 3 has all tool calls merged
-      expect(merged).toHaveLength(2);
-      expect(merged[1]?.toolCalls).toHaveLength(3);
-      expect(merged[1]?.toolCalls.map(t => t.name)).toEqual([
-        'tool-a',
-        'tool-b',
-        'tool-c',
-      ]);
+      expect(merged).toHaveLength(3);
+      expect(merged[0]?.toolCalls).toHaveLength(0);
+      expect(merged[1]?.assistantContent).toBe(EMPTY_TEXT_CONTENT);
+      expect(merged[1]?.toolCalls.map(t => t.name)).toEqual(['tool-a', 'tool-b']);
+      expect(merged[2]?.toolCalls.map(t => t.name)).toEqual(['tool-c']);
     });
 
-    it('flushes pending tool calls onto last turn when no subsequent turn has content', () => {
+    it('creates a placeholder turn for an LLM call with no input/output', () => {
+      const turns = [
+        makeTurn({
+          generation: {
+            id: 'gen-1',
+            value: {start_timestamp: 1000, end_timestamp: 1100},
+          } as any,
+          toolCalls: [{name: 'search', nodeId: 'tool-1', hasError: false}],
+        }),
+      ];
+
+      const merged = mergeEmptyTurns(turns);
+
+      expect(merged).toHaveLength(1);
+      expect(merged[0]?.assistantContent).toBe(EMPTY_TEXT_CONTENT);
+      expect(merged[0]?.toolCalls).toHaveLength(1);
+      expect(merged[0]?.toolCalls[0]?.name).toBe('search');
+      expect(merged[0]?.generation.id).toBe('gen-1');
+    });
+
+    it('folds consecutive empty LLM calls into one placeholder turn', () => {
+      const turns = [
+        makeTurn({
+          generation: {id: 'gen-1'} as any,
+          toolCalls: [{name: 'search', nodeId: 'tool-1', hasError: false}],
+        }),
+        makeTurn({
+          generation: {id: 'gen-2'} as any,
+          toolCalls: [{name: 'calc', nodeId: 'tool-2', hasError: false}],
+        }),
+      ];
+
+      const merged = mergeEmptyTurns(turns);
+
+      expect(merged).toHaveLength(1);
+      expect(merged[0]?.assistantContent).toBe(EMPTY_TEXT_CONTENT);
+      expect(merged[0]?.generation.id).toBe('gen-2');
+      expect(merged[0]?.toolCalls.map(t => t.name)).toEqual(['search', 'calc']);
+    });
+
+    it('keeps trailing empty LLM calls visible', () => {
       const turns = [
         makeTurn({
           generation: {id: 'gen-1'} as any,
@@ -615,10 +666,10 @@ describe('conversationMessages utilities', () => {
 
       const merged = mergeEmptyTurns(turns);
 
-      // The pending tool call should be flushed onto the last result turn
-      expect(merged).toHaveLength(1);
-      expect(merged[0]?.toolCalls).toHaveLength(1);
-      expect(merged[0]?.toolCalls[0]?.name).toBe('search');
+      expect(merged).toHaveLength(2);
+      expect(merged[0]?.toolCalls).toHaveLength(0);
+      expect(merged[1]?.assistantContent).toBe(EMPTY_TEXT_CONTENT);
+      expect(merged[1]?.toolCalls[0]?.name).toBe('search');
     });
 
     it('preserves user content turns even without assistant response', () => {
@@ -766,6 +817,36 @@ describe('conversationMessages utilities', () => {
 
       const assistantMessages = messages.filter(m => m.role === 'assistant');
       expect(assistantMessages).toHaveLength(1);
+    });
+
+    it('folds adjacent assistant placeholders into one message', () => {
+      const messages = turnsToMessages([
+        makeTurn({
+          generation: {
+            id: 'gen-1',
+            value: {start_timestamp: 1000, end_timestamp: 1100},
+          } as any,
+          userContent: 'Question',
+          assistantContent: EMPTY_TEXT_CONTENT,
+          toolCalls: [{name: 'search', nodeId: 'tool-1', hasError: false}],
+        }),
+        makeTurn({
+          generation: {
+            id: 'gen-2',
+            value: {start_timestamp: 1200, end_timestamp: 1300},
+          } as any,
+          assistantContent: EMPTY_TEXT_CONTENT,
+          toolCalls: [{name: 'calc', nodeId: 'tool-2', hasError: false}],
+        }),
+      ]);
+
+      const assistantMessages = messages.filter(m => m.role === 'assistant');
+      expect(assistantMessages).toHaveLength(1);
+      expect(assistantMessages[0]?.content).toBe(EMPTY_TEXT_CONTENT);
+      expect(assistantMessages[0]?.toolCalls?.map(t => t.name)).toEqual([
+        'search',
+        'calc',
+      ]);
     });
 
     it('does not deduplicate [Filtered] messages across turns', () => {
@@ -1188,6 +1269,65 @@ describe('conversationMessages utilities', () => {
     it('returns empty array when no generation spans', () => {
       const tool = createMockToolNode({id: 'tool-1', toolName: 'search'});
       expect(extractMessagesFromNodes([tool as any])).toEqual([]);
+    });
+
+    it('folds consecutive generation spans with no input/output into one placeholder', () => {
+      const gen1 = createMockNode({id: 'gen-1', startTimestamp: 1000});
+      const tool = createMockToolNode({
+        id: 'tool-1',
+        toolName: 'search',
+        startTimestamp: 1500,
+      });
+      const gen2 = createMockNode({id: 'gen-2', startTimestamp: 2000});
+
+      const messages = extractMessagesFromNodes([gen1, tool, gen2] as any);
+
+      const assistantMessages = messages.filter(m => m.role === 'assistant');
+      expect(assistantMessages).toHaveLength(1);
+      expect(assistantMessages[0]?.content).toBe(EMPTY_TEXT_CONTENT);
+      expect(assistantMessages[0]?.toolCalls).toHaveLength(1);
+      expect(assistantMessages[0]?.toolCalls?.[0]?.name).toBe('search');
+    });
+  });
+
+  describe('buildToolCallsFromSpans', () => {
+    it('converts tool spans to ToolCall objects', () => {
+      const tool1 = createMockToolNode({
+        id: 'tool-1',
+        toolName: 'search',
+        startTimestamp: 1000,
+        endTimestamp: 1200,
+      });
+      const tool2 = createMockToolNode({
+        id: 'tool-2',
+        toolName: 'calculator',
+        startTimestamp: 2000,
+        endTimestamp: 2050,
+      });
+
+      const toolCalls = buildToolCallsFromSpans([tool1, tool2] as any);
+
+      expect(toolCalls).toHaveLength(2);
+      expect(toolCalls[0]).toMatchObject({
+        name: 'search',
+        nodeId: 'tool-1',
+        hasError: false,
+      });
+      expect(toolCalls[1]).toMatchObject({
+        name: 'calculator',
+        nodeId: 'tool-2',
+        hasError: false,
+      });
+    });
+
+    it('skips spans without a tool name', () => {
+      const noName = createMockNode({id: 'gen-1'});
+      const toolCalls = buildToolCallsFromSpans([noName] as any);
+      expect(toolCalls).toHaveLength(0);
+    });
+
+    it('returns empty array for empty input', () => {
+      expect(buildToolCallsFromSpans([])).toEqual([]);
     });
   });
 

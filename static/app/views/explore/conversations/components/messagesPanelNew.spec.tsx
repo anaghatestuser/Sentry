@@ -57,7 +57,7 @@ describe('MessagesPanelNew', () => {
     jest.clearAllMocks();
   });
 
-  it('renders empty message when no nodes provided', () => {
+  it('shows "not captured" notice when there are no nodes at all', () => {
     render(
       <MessagesPanelNew
         nodes={[]}
@@ -67,7 +67,50 @@ describe('MessagesPanelNew', () => {
       />
     );
 
-    expect(screen.getByText('No messages found')).toBeInTheDocument();
+    expect(
+      screen.getByText('Message inputs and outputs were not captured')
+    ).toBeInTheDocument();
+  });
+
+  it('folds consecutive generation spans without input/output into one placeholder bubble', () => {
+    const genNode1 = createMockNode({id: 'gen-1', startTimestamp: 1000});
+    const genNode2 = createMockNode({id: 'gen-2', startTimestamp: 2000});
+
+    render(
+      <MessagesPanelNew
+        nodes={[genNode1, genNode2] as any}
+        selectedNodeId={null}
+        onSelectNode={mockOnSelectNode}
+        nodeTraceMap={new Map()}
+      />
+    );
+
+    expect(screen.getAllByText(EMPTY_TEXT_CONTENT)).toHaveLength(1);
+    expect(
+      screen.queryByText('Message inputs and outputs were not captured')
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows tool calls and notice when there are only tool spans and no generation spans', () => {
+    const toolNode = createMockToolNode({
+      id: 'tool-1',
+      toolName: 'search',
+      startTimestamp: 1000,
+    });
+
+    render(
+      <MessagesPanelNew
+        nodes={[toolNode] as any}
+        selectedNodeId={null}
+        onSelectNode={mockOnSelectNode}
+        nodeTraceMap={new Map()}
+      />
+    );
+
+    expect(screen.getByText('search')).toBeInTheDocument();
+    expect(
+      screen.getByText('Message inputs and outputs were not captured')
+    ).toBeInTheDocument();
   });
 
   it('renders user and assistant messages', () => {
