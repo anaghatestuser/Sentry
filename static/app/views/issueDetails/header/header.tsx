@@ -8,6 +8,8 @@ import {Flex, Grid} from '@sentry/scraps/layout';
 import {Link} from '@sentry/scraps/link';
 import {Tooltip} from '@sentry/scraps/tooltip';
 
+import type {BreadcrumbItem} from 'sentry/components/breadcrumbList';
+import {BreadcrumbList} from 'sentry/components/breadcrumbList';
 import {Breadcrumbs} from 'sentry/components/breadcrumbs';
 import {Count} from 'sentry/components/count';
 import {EventMessage} from 'sentry/components/events/eventMessage';
@@ -29,7 +31,10 @@ import {GroupActions} from 'sentry/views/issueDetails/actions/index';
 import {GroupPriority} from 'sentry/views/issueDetails/groupPriority';
 import {GroupHeaderAssigneeSelector} from 'sentry/views/issueDetails/header/assigneeSelector';
 import {GroupStatusSubtitle} from 'sentry/views/issueDetails/header/groupStatusSubtitle';
-import {IssueIdBreadcrumb} from 'sentry/views/issueDetails/header/issueIdBreadcrumb';
+import {
+  IssueIdBreadcrumb,
+  useIssueIdBreadcrumbItem,
+} from 'sentry/views/issueDetails/header/issueIdBreadcrumb';
 import {
   IssueDetailsTour,
   IssueDetailsTourContext,
@@ -74,12 +79,15 @@ export function GroupHeader({event, group, project}: GroupHeaderProps) {
 
   const issueTypeConfig = getConfigForIssueType(group, project);
 
-  const crumbs = [
+  const useNewBreadcrumbs = organization.features.includes('ui-migration-breadcrumbs');
+  const issueItem = useIssueIdBreadcrumbItem({project, group});
+  const crumbs: BreadcrumbItem[] = [
     {
-      label: 'Issues',
+      type: 'link',
+      label: t('Issues'),
       to: {pathname: `/organizations/${organization.slug}/issues/`, query},
     },
-    {label: <IssueIdBreadcrumb project={project} group={group} />},
+    ...(issueItem ? [issueItem] : []),
   ];
 
   return (
@@ -88,7 +96,22 @@ export function GroupHeader({event, group, project}: GroupHeaderProps) {
         <Flex justify="between">
           <Flex align="center" gap="md">
             <TopBar.Slot name="title">
-              <StyledBreadcrumbs crumbs={crumbs} />
+              {useNewBreadcrumbs ? (
+                <BreadcrumbList items={crumbs} />
+              ) : (
+                <StyledBreadcrumbs
+                  crumbs={[
+                    {
+                      label: 'Issues',
+                      to: {
+                        pathname: `/organizations/${organization.slug}/issues/`,
+                        query,
+                      },
+                    },
+                    {label: <IssueIdBreadcrumb project={project} group={group} />},
+                  ]}
+                />
+              )}
             </TopBar.Slot>
             {hasErrorUpsampling && (
               <Tooltip

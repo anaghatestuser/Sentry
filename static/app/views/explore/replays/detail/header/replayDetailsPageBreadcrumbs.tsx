@@ -6,6 +6,8 @@ import {Flex} from '@sentry/scraps/layout';
 import {Text} from '@sentry/scraps/text';
 import {Tooltip} from '@sentry/scraps/tooltip';
 
+import type {BreadcrumbItem} from 'sentry/components/breadcrumbList';
+import {BreadcrumbList} from 'sentry/components/breadcrumbList';
 import {Breadcrumbs} from 'sentry/components/breadcrumbs';
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
 import {Placeholder} from 'sentry/components/placeholder';
@@ -42,8 +44,8 @@ export function ReplayDetailsPageBreadcrumbs({readerResult}: Props) {
     replay: replayRecord ?? undefined,
   });
 
-  // We use a ref to store the initial location so that we can use it to navigate to the previous and next replays
-  // without dirtying the URL with the URL params from the tabs navigation.
+  // We use a ref to store the initial location so that we can navigate to the
+  // previous and next replays without dirtying the URL with the tab-navigation params.
   const initialLocation = useRef(location);
 
   const nextReplay = useMemo(
@@ -57,7 +59,8 @@ export function ReplayDetailsPageBreadcrumbs({readerResult}: Props) {
     () => (currentReplayIndex > 0 ? replays?.[currentReplayIndex - 1] : undefined),
     [replays, currentReplayIndex]
   );
-  // Create URL with current timestamp for copying
+
+  // URL with the current timestamp, for the copy action.
   const replayUrlWithTimestamp = replayRecord
     ? (() => {
         const url = new URL(window.location.href);
@@ -69,6 +72,102 @@ export function ReplayDetailsPageBreadcrumbs({readerResult}: Props) {
 
   const {copy} = useCopyToClipboard();
 
+  if (organization.features.includes('ui-migration-breadcrumbs')) {
+    const items: BreadcrumbItem[] = [
+      {
+        type: 'link',
+        label: t('Session Replay'),
+        to: {
+          pathname: makeReplaysPathname({path: '/', organization}),
+          query: {
+            ...eventView.generateQueryStringObject(),
+            project: replayRecord?.project_id,
+          },
+        },
+      },
+    ];
+
+    if (replayRecord) {
+      items.push({
+        type: 'page-title',
+        label: getShortEventId(replayRecord.id),
+        leadingGraphic: project ? (
+          <ProjectBadge disableLink project={project} avatarSize={16} hideName />
+        ) : (
+          <Placeholder width="16px" height="16px" />
+        ),
+        pagination: {
+          previous: {
+            ariaLabel: t('Previous replay based on search query'),
+            tooltip: previousReplay
+              ? t('Previous replay based on search query')
+              : undefined,
+            to: previousReplay
+              ? {
+                  pathname: makeReplaysPathname({
+                    path: `/${previousReplay.id}/`,
+                    organization,
+                  }),
+                  query: initialLocation.current.query,
+                }
+              : undefined,
+            onClick: () =>
+              trackAnalytics('replay.details-playlist-clicked', {
+                direction: 'previous',
+                organization,
+              }),
+          },
+          next: {
+            ariaLabel: t('Next replay based on search query'),
+            tooltip: nextReplay ? t('Next replay based on search query') : undefined,
+            to: nextReplay
+              ? {
+                  pathname: makeReplaysPathname({
+                    path: `/${nextReplay.id}/`,
+                    organization,
+                  }),
+                  query: initialLocation.current.query,
+                }
+              : undefined,
+            onClick: () =>
+              trackAnalytics('replay.details-playlist-clicked', {
+                direction: 'next',
+                organization,
+              }),
+          },
+        },
+        trailingActions: [
+          <BreadcrumbList.CopyAction
+            key="copy"
+            text={replayUrlWithTimestamp}
+            label={t('Copy link to replay at current timestamp')}
+            tooltip={t('Copy link to replay at current timestamp')}
+          />,
+          shouldShowRefreshButton ? (
+            <Button
+              key="refresh"
+              tooltipProps={{
+                title: t('Replay is outdated. Refresh for latest activity.'),
+              }}
+              data-test-id="refresh-button"
+              size="zero"
+              variant="link"
+              onClick={doRefresh}
+              icon={<IconRefresh size="xs" variant="accent" />}
+            >
+              <Text size="md" variant="accent">
+                {t('Update')}
+              </Text>
+            </Button>
+          ) : null,
+        ],
+      });
+    }
+
+    return <BreadcrumbList items={items} />;
+  }
+
+  // Legacy breadcrumbs (flag off).
   const listPageCrumb = {
     to: {
       pathname: makeReplaysPathname({

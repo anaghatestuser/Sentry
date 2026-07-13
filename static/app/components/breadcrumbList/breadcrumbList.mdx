@@ -1,0 +1,285 @@
+---
+title: BreadcrumbList
+description: A typed, accessible breadcrumb trail that collapses parent links into an overflow menu in narrow containers.
+category: navigation
+source: 'sentry/components/breadcrumbList'
+resources:
+  js: https://github.com/getsentry/sentry/blob/master/static/app/components/breadcrumbList/breadcrumbList.tsx
+  figma: https://www.figma.com/design/a638AEl7pFxj29zMODCiOB/Specs--Page-Frame-v1?node-id=1198-17420
+---
+
+import {ProjectsSavedBadge} from '@sentry/scraps/projectsSavedBadge';
+
+import {BreadcrumbList} from 'sentry/components/breadcrumbList';
+import {IconEllipsis, IconGlobe, IconStar} from 'sentry/icons';
+import * as Storybook from 'sentry/stories';
+
+export const documentation =
+  import('!!type-loader!sentry/components/breadcrumbList/breadcrumbList');
+
+`BreadcrumbList` renders a horizontal breadcrumb trail as inline content. It is designed to sit inside the page's heading (e.g. the TopBar title `<h1>`), which owns the landmark and heading semantics — so the trail itself renders no `<nav>` landmark and the current-page crumb is inline text, not its own heading. Each slot in the trail has an explicit `type` — developers must consciously choose a variant rather than having it inferred from position. At container widths below 500px, parent link crumbs automatically collapse into a single overflow (`…`) menu via a container query, keeping the page title always visible.
+
+## Usage
+
+```tsx
+import {BreadcrumbList} from 'sentry/components/breadcrumbList';
+```
+
+Pass a typed `items` array. Each entry is a discriminated union: a `type` key plus that type's own props, flattened onto the same object.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Organization', to: '/organizations/sentry/'},
+      {type: 'link', label: 'Projects', to: '/organizations/sentry/projects/'},
+      {type: 'link', label: 'javascript', to: '/settings/sentry/projects/javascript/'},
+      {type: 'page-title', label: 'General Settings'},
+    ]}
+  />
+</Storybook.Demo>
+```tsx
+<BreadcrumbList
+  items={[
+    {type: 'link', label: 'Organization', to: '/organizations/sentry/'},
+    {type: 'link', label: 'Projects', to: '/organizations/sentry/projects/'},
+    {type: 'link', label: 'javascript', to: '/settings/sentry/projects/javascript/'},
+    {type: 'page-title', label: 'General Settings'},
+  ]}
+/>
+```
+
+## Item types
+
+### `'link'` — parent page
+
+A clickable, muted-weight crumb that navigates to a parent page. Use for every item except the current page. Set `preservePageFilters` to carry project/environment/date filters across the navigation.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {
+        type: 'link',
+        label: 'A very long project name that will be truncated',
+        to: '/organizations/sentry/projects/',
+      },
+      {type: 'page-title', label: 'Current Page'},
+    ]}
+  />
+</Storybook.Demo>
+```tsx
+{type: 'link', label: 'Projects', to: '/organizations/sentry/projects/'}
+{type: 'link', label: 'Issues', to: '/issues/', preservePageFilters: true}
+```
+
+### `'page-title'` — current page
+
+The final crumb — bold, non-interactive, and always visible. Represents the page the user is currently on.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Issues', to: '/organizations/sentry/issues/'},
+      {type: 'page-title', label: 'TypeError: Cannot read properties of undefined'},
+    ]}
+  />
+</Storybook.Demo>
+```tsx
+{type: 'page-title', label: 'TypeError: Cannot read properties of undefined'}
+```
+
+### `'select-projects'` — project picker
+
+A `CompactSelect` trigger used in settings pages where the user can switch between projects inline. Accepts standard `options`, `value`, and `onChange` props.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Settings', to: '/settings/'},
+      {
+        type: 'select-projects',
+        value: 'javascript',
+        options: [
+          {value: 'javascript', label: 'javascript'},
+          {value: 'python', label: 'python'},
+          {value: 'ruby', label: 'ruby'},
+        ],
+        onChange: () => {},
+      },
+      {type: 'page-title', label: 'Client Keys (DSN)'},
+    ]}
+  />
+</Storybook.Demo>
+```tsx
+{
+  type: 'select-projects',
+  value: 'javascript',
+  options: [{value: 'javascript', label: 'javascript'}, {value: 'python', label: 'python'}],
+  onChange: option => navigate(`/settings/${org.slug}/projects/${option.value}/`),
+}
+```
+
+## Leading graphic
+
+```tsx
+import {ProjectsSavedBadge} from '@sentry/scraps/projectsSavedBadge';
+```
+
+All item types accept an optional `leadingGraphic` prop typed as `React.ReactNode` — any decorative node (a `ProjectsSavedBadge`, an avatar, or a Sentry icon). It's rendered aria-hidden inside a fixed 16×16 slot, so the label always carries the meaning.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {
+        type: 'link',
+        label: 'My Projects',
+        to: '/settings/sentry/projects/',
+        leadingGraphic: (
+          <ProjectsSavedBadge projectPlatforms={['python', 'javascript']} />
+        ),
+      },
+      {
+        type: 'page-title',
+        label: 'Client Keys (DSN)',
+        leadingGraphic: (
+          <ProjectsSavedBadge projectPlatforms={['python', 'javascript']} />
+        ),
+      },
+    ]}
+  />
+</Storybook.Demo>
+```tsx leadingGraphic=
+{<ProjectsSavedBadge projectPlatforms={['python', 'javascript']} />}
+```
+
+## Editable title
+
+The `'editable-title'` item renders the current page as a click-to-edit field instead of static text — for pages that let you rename in place (dashboards, automations, detectors, Discover). Pass a `<BreadcrumbList.EditableTitle />` element as the `title` prop; it wraps `EditableText` in its compact variant so it inherits the crumb row's size and weight. It also accepts a `leadingGraphic`. Unlike `'page-title'`, it has no `trailingActions` slot — `EditableText` provides its own edit affordance.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Dashboards', to: '/organizations/sentry/dashboards/'},
+      {
+        type: 'editable-title',
+        title: (
+          <BreadcrumbList.EditableTitle
+            value="Frontend Overview"
+            onChange={() => {}}
+            aria-label="Edit dashboard name"
+          />
+        ),
+      },
+    ]}
+  />
+</Storybook.Demo>
+```tsx
+{
+  type: 'editable-title',
+  title: (
+    <BreadcrumbList.EditableTitle
+      value={dashboard.title}
+      onChange={handleRename}
+      aria-label="Edit dashboard name"
+    />
+  ),
+}
+```
+
+## Pagination
+
+The `'page-title'` item accepts an optional `pagination` prop for pages where the user can step through a list of items (e.g. issues, replays, traces). Pass a `{previous, next}` object — each with an `ariaLabel`, an optional `to` URL (when omitted the chevron renders disabled — useful at the ends of a list), an optional `disabled` flag, and an optional rich `tooltip`. The two chevron buttons are rendered internally.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Issues', to: '/organizations/sentry/issues/'},
+      {
+        type: 'page-title',
+        label: 'TypeError: Cannot read properties of undefined',
+        pagination: {
+          previous: {ariaLabel: 'Previous issue', to: '/issues/122/'},
+          next: {ariaLabel: 'Next issue', to: '/issues/124/', disabled: true},
+        },
+      },
+    ]}
+  />
+</Storybook.Demo>
+```tsx pagination=
+{{
+  previous: {ariaLabel: 'Previous issue', to: '/issues/122/'},
+  next: {ariaLabel: 'Next issue', to: '/issues/124/', disabled: true},
+}}
+```
+
+## Trailing actions
+
+The `'page-title'` item accepts a `trailingActions` slot rendered after the label — e.g. copy, share, or a page-level actions menu. The slot is **bounded**: it takes the component's own compound parts (`BreadcrumbList.CopyAction`, `BreadcrumbList.MenuAction`) or a plain `Button`/`LinkButton`, or an array of them (falsy entries are dropped so you can inline conditionals) — never an arbitrary node. This keeps the trailing area visually consistent across pages.
+
+Trailing actions are always visible — a persistent, keyboard-accessible affordance rather than a hover-revealed one. Clipboard and analytics wiring live in the consumer via `text`/`onCopy`.
+
+<Storybook.Demo>
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Issues', to: '/organizations/sentry/issues/'},
+      {
+        type: 'page-title',
+        label: 'JAVASCRIPT-2X9',
+        leadingGraphic: <ProjectsSavedBadge projectPlatforms={['javascript']} />,
+        trailingActions: [
+          <BreadcrumbList.CopyAction
+            key="copy"
+            text="JAVASCRIPT-2X9"
+            label="Copy Short-ID"
+          />,
+          <BreadcrumbList.MenuAction
+            key="menu"
+            triggerLabel="More actions"
+            triggerIcon={<IconEllipsis />}
+            items={[{key: 'share', label: 'Share', leadingItems: <IconGlobe />}]}
+          />,
+        ],
+      },
+    ]}
+  />
+</Storybook.Demo>
+```tsx trailingActions=
+{[
+  <BreadcrumbList.CopyAction
+    key="copy"
+    text={group.shortId}
+    label="Copy Short-ID"
+    onCopy={() => trackAnalytics('issue.shortid_copied', {organization})}
+  />,
+  isPublic && shareUrl && (
+    <Button
+      key="share"
+      size="zero"
+      variant="transparent"
+      icon={<IconGlobe />}
+      aria-label="Share"
+      onClick={openShareModal}
+    />
+  ),
+]}
+```
+
+## Overflow (container query)
+
+`BreadcrumbList` sets `containerType="inline-size"` on its outer element. When that container is narrower than 500px, every parent item is hidden and only the `'page-title'` stays visible. `'link'` parents are additionally replaced with a single `…` overflow button; other parent types (e.g. `'select-projects'`) simply collapse out of view — they are not added to the overflow menu.
+
+Drag the sizing handle below to see the transition:
+
+<Storybook.SizingWindow display="block">
+  <BreadcrumbList
+    items={[
+      {type: 'link', label: 'Settings', to: '/settings/'},
+      {type: 'link', label: 'javascript', to: '/settings/sentry/projects/javascript/'},
+      {
+        type: 'link',
+        label: 'Client Keys (DSN)',
+        to: '/settings/sentry/projects/javascript/keys/',
+      },
+      {type: 'page-title', label: 'web-frontend-dsn'},
+    ]}
+  />
+</Storybook.SizingWindow>
